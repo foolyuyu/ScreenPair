@@ -89,8 +89,9 @@ func applicationElement(_ pid: pid_t) -> AXUIElement {
 
 func movable(_ window: AXUIElement, panels: Bool = false) -> Bool {
     let role = attribute(window, kAXSubroleAttribute) as? String
-    let panelRoles = [kAXDialogSubrole, kAXFloatingWindowSubrole, kAXSystemFloatingWindowSubrole, kAXApplicationDialogSubrole,
-                      kAXApplicationAlertDialogSubrole, kAXSystemDialogSubrole]
+    // The AX wire values work on older SDKs that do not declare the two application-dialog constants.
+    let panelRoles = [kAXDialogSubrole, kAXFloatingWindowSubrole, kAXSystemFloatingWindowSubrole, kAXSystemDialogSubrole,
+                      "AXApplicationDialog", "AXApplicationAlertDialog"]
     let customWindow = panels && (role == nil || role == kAXUnknownSubrole) && attribute(window, kAXRoleAttribute) as? String == kAXWindowRole
     let movablePanel = panels && (customWindow || panelRoles.contains(role ?? ""))
     if movablePanel {
