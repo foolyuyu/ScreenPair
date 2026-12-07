@@ -6,6 +6,10 @@ func displayID(_ screen: NSScreen) -> CGDirectDisplayID {
     (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as! NSNumber).uint32Value
 }
 
+func screenWithID(_ id: CGDirectDisplayID) -> NSScreen? {
+    NSScreen.screens.first { displayID($0) == id }
+}
+
 func displayInfo(_ screen: NSScreen) -> Display {
     let id = displayID(screen)
     let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue()
@@ -47,7 +51,7 @@ func hitElement(at point: CGPoint) -> AXUIElement? {
 }
 
 enum DockDestination {
-    case application(String), restore, document(URL), other
+    case application(String), restore(AXUIElement?), document(URL), other
 }
 
 func elementURL(_ element: AXUIElement) -> URL? {
@@ -64,7 +68,14 @@ func dockDestination(_ hit: AXUIElement) -> DockDestination? {
     for _ in 0..<6 {
         guard let node = current else { break }
         switch attribute(node, kAXSubroleAttribute) as? String {
-        case kAXMinimizedWindowDockItemSubrole: return .restore
+        case kAXMinimizedWindowDockItemSubrole:
+            // Some Dock items expose a direct AX relationship. Tile titles are not unique.
+            var linked = attribute(node, kAXLinkedUIElementsAttribute) as? [AXUIElement] ?? []
+            if let window = elementAttribute(node, kAXWindowAttribute) { linked.append(window) }
+            let windows = Set(linked.filter {
+                processID(of: $0) != pid && attribute($0, kAXRoleAttribute) as? String == kAXWindowRole
+            })
+            return .restore(windows.count == 1 ? windows.first : nil)
         case kAXApplicationDockItemSubrole:
             if let url = elementURL(node), let bundle = Bundle(url: url)?.bundleIdentifier { return .application(bundle) }
         case kAXDocumentDockItemSubrole, kAXURLDockItemSubrole, kAXFolderDockItemSubrole:
@@ -87,28 +98,43 @@ func applicationElement(_ pid: pid_t) -> AXUIElement {
     return element
 }
 
-func movable(_ window: AXUIElement, panels: Bool = false) -> Bool {
-    let role = attribute(window, kAXSubroleAttribute) as? String
-    // The AX wire values work on older SDKs that do not declare the two application-dialog constants.
-    let panelRoles = [kAXDialogSubrole, kAXFloatingWindowSubrole, kAXSystemFloatingWindowSubrole, kAXSystemDialogSubrole,
-                      "AXApplicationDialog", "AXApplicationAlertDialog"]
-    let customWindow = panels && (role == nil || role == kAXUnknownSubrole) && attribute(window, kAXRoleAttribute) as? String == kAXWindowRole
-    let movablePanel = panels && (customWindow || panelRoles.contains(role ?? ""))
-    if movablePanel {
-        var writable = DarwinBoolean(false)
-        guard AXUIElementIsAttributeSettable(window, kAXPositionAttribute as CFString, &writable) == .success,
-              writable.boolValue else { return false }
+private struct MovableFrame {
+    let frame: CGRect
+    init?(_ window: AXUIElement, panels: Bool, allowMinimized: Bool = false) {
+        let names = [kAXRoleAttribute, kAXSubroleAttribute, kAXMinimizedAttribute, "AXFullScreen",
+                     kAXPositionAttribute, kAXSizeAttribute] as CFArray
+        var values: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(window, names, [], &values) == .success,
+              let attrs = values as? [AnyObject], attrs.count == 6,
+              attrs[0] as? String == kAXWindowRole, attrs[3] as? Bool != true,
+              allowMinimized || attrs[2] as? Bool != true,
+              CFGetTypeID(attrs[4]) == AXValueGetTypeID(), CFGetTypeID(attrs[5]) == AXValueGetTypeID() else { return nil }
+        let role = attrs[1] as? String
+        if role != kAXStandardWindowSubrole {
+            let panelRoles = [kAXDialogSubrole, kAXFloatingWindowSubrole, kAXSystemFloatingWindowSubrole,
+                              kAXSystemDialogSubrole, "AXApplicationDialog", "AXApplicationAlertDialog", kAXUnknownSubrole]
+            var writable = DarwinBoolean(false)
+            guard panels, role.map(panelRoles.contains) ?? true,
+                  AXUIElementIsAttributeSettable(window, kAXPositionAttribute as CFString, &writable) == .success,
+                  writable.boolValue else { return nil }
+        }
+        var point = CGPoint.zero, size = CGSize.zero
+        guard AXValueGetValue(attrs[4] as! AXValue, .cgPoint, &point),
+              AXValueGetValue(attrs[5] as! AXValue, .cgSize, &size), size.width > 0, size.height > 0 else { return nil }
+        frame = CGRect(origin: point, size: size)
     }
-    return WindowEligibility.shouldMove(
-        standard: role == kAXStandardWindowSubrole || movablePanel,
-        minimized: attribute(window, kAXMinimizedAttribute) as? Bool == true,
-        fullscreen: attribute(window, "AXFullScreen") as? Bool == true,
-        isOrigin: false
-    )
+}
+
+func movable(_ window: AXUIElement, panels: Bool = false) -> Bool {
+    MovableFrame(window, panels: panels) != nil
 }
 
 @discardableResult func place(_ window: AXUIElement, at frame: CGRect, panels: Bool = false) -> Bool {
-    guard movable(window, panels: panels), let current = windowFrame(window) else { return false }
+    guard let current = MovableFrame(window, panels: panels) else { return false }
+    return place(window, from: current.frame, at: frame)
+}
+
+private func place(_ window: AXUIElement, from current: CGRect, at frame: CGRect) -> Bool {
     if near(current, frame) { return true }
     var point = frame.origin
     var size = frame.size
@@ -128,23 +154,24 @@ final class WindowMover {
     var didPlace: ((AXUIElement) -> Void)?
     var canUndo: Bool { !history.isEmpty }
 
-    @discardableResult func move(_ window: AXUIElement, to screen: NSScreen, rescue: Bool = false, panels: Bool = false) -> Bool {
+    @discardableResult func move(_ window: AXUIElement, to screen: NSScreen, rescue: Bool = false,
+                                 panels: Bool = false, allowMinimized: Bool = false) -> Bool {
         let target = displayInfo(screen)
         let displays = NSScreen.screens.map(displayInfo)
-        guard movable(window, panels: panels), let frame = windowFrame(window) else { return false }
+        guard let frame = MovableFrame(window, panels: panels, allowMinimized: allowMinimized)?.frame else { return false }
         guard let source = Display.containingMost(of: frame, in: displays) else {
-            let moved = place(window, at: target.centeredFrame(for: frame.size), panels: panels)
+            let moved = place(window, from: frame, at: target.centeredFrame(for: frame.size))
             if moved { didPlace?(window) }
             return moved
         }
         if source.id == target.id {
             if rescue, !Display.titleBarReachable(frame, on: displays) {
-                guard place(window, at: target.centeredFrame(for: frame.size), panels: panels) else { return false }
+                guard place(window, from: frame, at: target.centeredFrame(for: frame.size)) else { return false }
             }
             didPlace?(window)
             return true
         }
-        guard place(window, at: target.fit(frame, from: source), panels: panels) else { return false }
+        guard place(window, from: frame, at: target.fit(frame, from: source)) else { return false }
         didPlace?(window)
         history.append(Move(window: window, frame: frame, display: source, panels: panels))
         if history.count > 12 { history.removeFirst() }

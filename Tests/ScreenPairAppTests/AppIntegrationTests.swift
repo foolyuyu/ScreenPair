@@ -7,11 +7,11 @@ import ScreenPairCore
 final class AppIntegrationTests: XCTestCase {
     func testVideoLinkCanOpenTheHostPlayerOrReuseTheBrowserItActivated() {
         let web = OpenTarget(bundle: "browser", document: URL(string: "https://example.invalid/video"), existing: [], baselineKnown: false)
-        let host = WindowFollowing.Source(pid: 1, protected: [], existing: [], sheets: [], canHandOff: true, openTarget: web)
+        let host = WindowActions.Source(pid: 1, protected: [], existing: [], sheets: [], canHandOff: true, openTarget: web)
         let window = AXUIElementCreateApplication(1)
-        let player = WindowFollowing.Result(pid: 1, element: window, kind: .created)
+        let player = WindowActions.Result(pid: 1, element: window, kind: .created)
         XCTAssertTrue(host.accepts(player, bundle: "video-app", focused: false, front: 1, activated: nil, age: 0.2))
-        let browser = WindowFollowing.Result(pid: 2, element: window, kind: .focus)
+        let browser = WindowActions.Result(pid: 2, element: window, kind: .focus)
         XCTAssertTrue(host.accepts(browser, bundle: "browser", focused: true, front: 2, activated: 2, age: 0.3))
         XCTAssertFalse(host.accepts(browser, bundle: "browser", focused: true, front: 2, activated: nil, age: 0.3))
     }
@@ -20,11 +20,11 @@ final class AppIntegrationTests: XCTestCase {
         // These handles are used only for identity comparisons; no AX messages are sent.
         let original = AXUIElementCreateApplication(1)
         let sibling = AXUIElementCreateApplication(2)
-        let click = WindowFollowing.Source(pid: 1, protected: [original], existing: [original, sibling],
+        let click = WindowActions.Source(pid: 1, protected: [original], existing: [original, sibling],
                                            sheets: [], canHandOff: false, openTarget: nil)
-        let same = WindowFollowing.Result(pid: 1, element: original, kind: .focus)
-        let different = WindowFollowing.Result(pid: 1, element: sibling, kind: .focus)
-        let unrelated = WindowFollowing.Result(pid: 2, element: sibling, kind: .created)
+        let same = WindowActions.Result(pid: 1, element: original, kind: .focus)
+        let different = WindowActions.Result(pid: 1, element: sibling, kind: .focus)
+        let unrelated = WindowActions.Result(pid: 2, element: sibling, kind: .created)
         XCTAssertFalse(click.accepts(same, bundle: "app", focused: true, front: 1, activated: nil, age: 0))
         XCTAssertFalse(click.accepts(different, bundle: "app", focused: false, front: 1, activated: nil, age: 0))
         XCTAssertFalse(click.accepts(unrelated, bundle: "other", focused: true, front: 2, activated: 2, age: 0.2))

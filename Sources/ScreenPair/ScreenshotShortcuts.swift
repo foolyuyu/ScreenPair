@@ -13,6 +13,10 @@ enum ShortcutMode: String, CaseIterable {
     var modifiers: UInt32 { self == .standard ? UInt32(cmdKey | shiftKey) : UInt32(controlKey | optionKey) }
 }
 
+enum ScreenshotCommand: UInt32 {
+    case full = 3, area = 4
+}
+
 enum ShortcutError: LocalizedError {
     case unavailable, conflict
     var errorDescription: String? {
@@ -28,7 +32,14 @@ final class ScreenshotShortcuts {
     private var handler: EventHandlerRef?
     private var refs: [EventHotKeyRef] = []
     private(set) var mode: ShortcutMode = .off
-    var action: ((UInt32) -> Void)?
+    private var action: ((ScreenshotCommand, TimeInterval) -> Void)?
+
+    func bind(to interaction: InteractionDisplay, perform: @escaping (ScreenshotCommand, CGDirectDisplayID, TimeInterval) -> Void) {
+        action = { [weak interaction] command, time in
+            guard let screen = interaction?.screen(at: time) else { return }
+            perform(command, displayID(screen), time)
+        }
+    }
 
     func select(_ newMode: ShortcutMode) throws {
         guard newMode != mode else { return }
@@ -59,8 +70,9 @@ final class ScreenshotShortcuts {
             var key = EventHotKeyID()
             let result = GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                                            nil, MemoryLayout<EventHotKeyID>.size, nil, &key)
-            guard result == noErr, key.signature == instance.signature else { return OSStatus(eventNotHandledErr) }
-            instance.action?(key.id)
+            guard result == noErr, key.signature == instance.signature, instance.mode != .off,
+                  let command = ScreenshotCommand(rawValue: key.id) else { return OSStatus(eventNotHandledErr) }
+            instance.action?(command, GetEventTime(event))
             return noErr
         }, 1, &type, Unmanaged.passUnretained(self).toOpaque(), &handler)
         if result != noErr { throw ShortcutError.unavailable }

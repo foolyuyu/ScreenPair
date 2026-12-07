@@ -24,9 +24,9 @@ final class WindowEvents {
         let app = applicationElement(pid)
         let context = Unmanaged.passUnretained(self).toOpaque()
         var subscribed = false
-        for name in [kAXWindowCreatedNotification, kAXSheetCreatedNotification, kAXWindowDeminiaturizedNotification,
+        for name in [kAXWindowCreatedNotification, kAXCreatedNotification, kAXSheetCreatedNotification, kAXWindowDeminiaturizedNotification,
                      kAXWindowMiniaturizedNotification, kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification,
-                     kAXMenuOpenedNotification, kAXMenuItemSelectedNotification] {
+                     kAXMenuOpenedNotification, kAXMenuClosedNotification, kAXMenuItemSelectedNotification] {
             if AXObserverAddNotification(observer, app, name as CFString, context) == .success { subscribed = true }
         }
         guard subscribed else { return }

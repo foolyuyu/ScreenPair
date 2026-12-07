@@ -51,12 +51,23 @@ struct OpenTarget {
         return nil
     }
 
+    private func windowDocument(_ window: AXUIElement) -> URL? {
+        guard let path = attribute(window, kAXDocumentAttribute) as? String, !path.isEmpty else { return nil }
+        return path.hasPrefix("/") ? URL(fileURLWithPath: path) : URL(string: path)
+    }
+
+    private func matches(_ url: URL, _ document: URL) -> Bool {
+        document.isFileURL ? url.isFileURL && url.standardizedFileURL.path == document.standardizedFileURL.path : url == document
+    }
+
+    func matchesDocument(of window: AXUIElement) -> Bool {
+        guard let document, let url = windowDocument(window) else { return false }
+        return matches(url, document)
+    }
+
     func accepts(_ window: AXUIElement) -> Bool {
         guard let document else { return true }
-        if let path = attribute(window, kAXDocumentAttribute) as? String, !path.isEmpty {
-            let url = path.hasPrefix("/") ? URL(fileURLWithPath: path) : URL(string: path)
-            return document.isFileURL ? url?.standardizedFileURL.path == document.standardizedFileURL.path : url == document
-        }
+        if let url = windowDocument(window) { return matches(url, document) }
         return baselineKnown && !existing.contains { CFEqual($0, window) }
     }
 }

@@ -24,3 +24,17 @@ final class ClickDisplayTests: XCTestCase {
         XCTAssertNil(origin.target(available: [], pointer: 2))
     }
 }
+
+extension ClickDisplayTests {
+    func testQueuedShortcutResolvesAgainstTheInputTimelineInBothDirections() {
+        var history = ClickDisplayMemory()
+        history.remember(1, at: 10)
+        history.remember(2, at: 11)
+        history.remember(1, at: 12)
+        // A delayed menu callback may be delivered after the next real click.
+        history.remember(2, at: 11.2)
+        XCTAssertEqual(history.target(available: [1, 2], pointer: 2, at: 10.5), 1)
+        XCTAssertEqual(history.target(available: [1, 2], pointer: 1, at: 11.5), 2)
+        XCTAssertEqual(history.target(available: [1, 2], pointer: 2, at: 12.5), 1)
+    }
+}

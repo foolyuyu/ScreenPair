@@ -35,7 +35,8 @@ final class SelectionView: NSView {
         needsDisplay = true
     }
     override func mouseUp(with event: NSEvent) {
-        if !choosingWindow { mouseDragged(with: event) }
+        if choosingWindow { hoverWindow(event.locationInWindow) }
+        else { mouseDragged(with: event) }
         guard let area, !area.isEmpty, !choosingWindow || hoveredID != nil else { anchor = nil; return }
         done?(Target(id: screenID, area: topDownRect(area, height: bounds.height),
                      window: choosingWindow ? hoveredID : nil), event.modifierFlags.contains(.control))
@@ -53,6 +54,7 @@ final class SelectionView: NSView {
         if choosingWindow { hoverWindow(event.locationInWindow) }
     }
     func hoverWindow(_ point: CGPoint) {
+        guard bounds.contains(point) else { hoveredID = nil; area = nil; needsDisplay = true; return }
         let display = CGDisplayBounds(screenID)
         let global = CGPoint(x: display.minX + point.x, y: display.minY + bounds.height - point.y)
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
@@ -97,8 +99,10 @@ final class SelectionView: NSView {
     }
 }
 
-@MainActor func select(on screen: NSScreen, completion: @escaping (Target?, Bool) -> Void) -> SelectionPanel {
-    let panel = SelectionPanel(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+@MainActor func select(on screen: NSScreen, present: (NSPanel) -> Void, completion: @escaping (Target?, Bool) -> Void) -> SelectionPanel {
+    let local = CGRect(origin: .zero, size: screen.frame.size)
+    let panel = SelectionPanel(contentRect: local, styleMask: [.borderless, .nonactivatingPanel],
+                               backing: .buffered, defer: true, screen: screen)
     panel.level = .screenSaver
     panel.hidesOnDeactivate = false
     panel.hasShadow = false
@@ -111,7 +115,7 @@ final class SelectionView: NSView {
     panel.contentView = view
     panel.setFrame(screen.frame, display: false)
     panel.acceptsMouseMovedEvents = true
-    panel.makeKeyAndOrderFront(nil)
+    present(panel)
     panel.makeFirstResponder(view)
     panel.invalidateCursorRects(for: view)
     panel.onFocusLost = { completion(nil, false) }

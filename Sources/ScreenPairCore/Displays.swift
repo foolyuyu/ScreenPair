@@ -78,7 +78,7 @@ public func clippedSelection(from start: CGPoint, to end: CGPoint, bounds: CGRec
 
 public func previewFrame(in visible: CGRect, image: CGSize) -> CGRect {
     let scale = min(182 / max(1, image.width), 116 / max(1, image.height))
-    let size = CGSize(width: max(12, image.width * scale) + 8, height: max(12, image.height * scale) + 8)
+    let size = CGSize(width: max(12, (image.width * scale).rounded()) + 8, height: max(12, (image.height * scale).rounded()) + 8)
     return CGRect(x: visible.maxX - size.width - 18, y: visible.minY + 16, width: size.width, height: size.height)
 }
 

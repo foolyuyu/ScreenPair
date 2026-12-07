@@ -299,3 +299,48 @@ extension DualDisplayTests {
         XCTAssertTrue(second.frame.contains(preview))
     }
 }
+
+extension DualDisplayTests {
+    @MainActor func testTwoApplicationsCanCompleteTheirActionsInReverseOrder() async throws {
+        guard AXIsProcessTrusted() else { throw XCTSkip("The native fixture requires Accessibility") }
+        let a = try await startFixture(requiresTwo: false)
+        defer { a.process.terminate() }
+        let b = try await startFixture(requiresTwo: false)
+        defer { b.process.terminate() }
+        let fixtures = [a, b]
+        let owners = try fixtures.map { try XCTUnwrap(NSRunningApplication(processIdentifier: $0.process.processIdentifier)) }
+        let bundle = try XCTUnwrap(owners.first?.bundleIdentifier)
+        let mover = WindowMover()
+        var placed = Set<AXUIElement>()
+        mover.didPlace = { placed.insert($0) }
+        let following = WindowFollowing(mover: mover, excluded: { $0 != bundle })
+        following.setMonitoring(true, applications: owners)
+        defer { following.setMonitoring(false) }
+        var controls = [AXUIElement]()
+        var siblings = [(AXUIElement, CGRect)]()
+        for (i, fixture) in fixtures.enumerated() {
+            let pid = fixture.process.processIdentifier
+            let app = applicationElement(pid)
+            let source = try XCTUnwrap(namedWindow("ScreenPair test 0", in: app))
+            let sibling = try XCTUnwrap(namedWindow("ScreenPair test 1", in: app))
+            siblings.append((sibling, try XCTUnwrap(windowFrame(sibling))))
+            let button = try XCTUnwrap(descendant(source, depth: 4) { attribute($0, kAXTitleAttribute) as? String == "Show test panel" })
+            controls.append(button)
+            _ = following.begin(click(on: fixture.windows[i].display, pid: pid), hit: button)
+            following.finishClick()
+        }
+        for i in [1, 0] {
+            XCTAssertEqual(AXUIElementPerformAction(controls[i], kAXPressAction as CFString), .success)
+            let app = applicationElement(fixtures[i].process.processIdentifier)
+            let _: Bool = try await waitFor("independent panel on its originating screen") {
+                guard let panel = namedWindow("ScreenPair fixture panel", in: app), placed.contains(panel),
+                      let frame = windowFrame(panel), CGDisplayBounds(fixtures[i].windows[i].display).contains(frame) else { return nil }
+                return true
+            }
+        }
+        for (window, frame) in siblings {
+            XCTAssertFalse(placed.contains(window))
+            XCTAssertTrue(near(try XCTUnwrap(windowFrame(window)), frame))
+        }
+    }
+}

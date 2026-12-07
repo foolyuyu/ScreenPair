@@ -13,9 +13,16 @@ import ServiceManagement
     private let shortcuts = ScreenshotShortcuts()
     private let menu = NSMenu()
     private var item: NSStatusItem?
+    private var notice: NSAlert?
     private var lastRegularApp: NSRunningApplication?
     private var shortcutIssue: String?
-    private var lastRequestedMode: ShortcutMode?
+    private struct ScreenGeometry: Equatable {
+        let id: CGDirectDisplayID
+        let frame: CGRect
+        let scale: CGFloat
+    }
+    private var desktop: [ScreenGeometry] = []
+    private var menuDisplay: CGDirectDisplayID?
     private var lastTrust: Bool?
     private var lastStatus: String?
     private let statusLog = Logger(subsystem: "io.github.foolyuyu.ScreenPair", category: "status")
@@ -49,13 +56,17 @@ import ServiceManagement
         menu.autoenablesItems = false
         barItem.menu = menu
         item = barItem
-        shortcuts.action = { [weak self] id in self?.takeShot(area: id == 4) }
+        shortcuts.bind(to: interaction) { [weak self] command, display, time in
+            self?.takeShot(command, on: display, at: time)
+        }
         screenshots.errorHandler = { [weak self] error, display in self?.alert("截图未完成", error.localizedDescription, on: display) }
         following.commandDisplay = { [weak self] in self?.interaction.screen.map(displayID) }
         finder.didPlace = { [weak self] window in self?.layout.claim(window) }
+        interaction.inputBegan = { [weak self] click in self?.following.newInput(at: click.timestamp) }
         interaction.began = { [weak self] click in self?.following.begin(click) ?? false }
-        interaction.completed = { [weak self] _ in self?.following.finishClick() }
-        interaction.cancelled = { [weak self] in self?.following.cancel() }
+        interaction.completed = { [weak self] click in self?.following.finishClick(at: click.timestamp) }
+        interaction.cancelled = { [weak self] click in self?.following.cancelPress(click) }
+        interaction.interrupted = { [weak self] in self?.following.cancel() }
         screenshots.preview.willOpen = { [weak self] url, reveal, display in
             if let target = OpenTarget.forURL(url, reveal: reveal) { self?.following.opening(target, on: display) }
         }
@@ -70,7 +81,7 @@ import ServiceManagement
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         if let front = NSWorkspace.shared.frontmostApplication, front.activationPolicy == .regular { lastRegularApp = front }
-        refresh()
+        screensChanged()
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }
@@ -94,19 +105,19 @@ import ServiceManagement
         following.setMonitoring(windowsOn && NSScreen.screens.count > 1 && (following.dock || following.withinApps || following.fromFinder))
         if !sleeping { layout.enable(windowsOn && prefs.bool(forKey: Key.restore)) }
         let wanted = desiredMode
-        let mode = wanted != .off && CGPreflightScreenCaptureAccess() ? wanted : .off
-        if mode != lastRequestedMode {
+        let mode: ShortcutMode = sleeping ? .off : wanted
+        if shortcuts.mode != mode {
             do { try shortcuts.select(mode); shortcutIssue = nil }
             catch { shortcutIssue = error.localizedDescription }
-            lastRequestedMode = mode
-        }
+        } else { shortcutIssue = nil }
         let windowStatus: String
         if !trusted { windowStatus = "需要辅助功能权限" }
         else if prefs.bool(forKey: Key.paused) { windowStatus = "已暂停" }
         else if NSScreen.screens.count < 2 { windowStatus = "等待第二块屏" }
         else { windowStatus = "已启用" }
-        let captureStatus = shortcutIssue != nil ? "快捷键冲突" :
-            (wanted == .off ? "菜单截图" : (mode == .off ? "需要录屏权限" : mode.title))
+        let permission = CGPreflightScreenCaptureAccess() ? "录屏已授权" : "需要录屏权限"
+        let binding = shortcuts.mode == .off ? "菜单截图" : shortcuts.mode.title + " 已注册"
+        let captureStatus = [binding, permission, shortcutIssue == nil ? nil : "所选快捷键冲突，正在重试"].compactMap { $0 }.joined(separator: " · ")
         let status = "ScreenPair · 窗口跟随" + windowStatus + " · 截图" + captureStatus
         if status != lastStatus {
             lastStatus = status
@@ -116,7 +127,13 @@ import ServiceManagement
         }
     }
 
-    func menuWillOpen(_ menu: NSMenu) { interaction.confirmMenuClick(NSApp.currentEvent) }
+    func menuWillOpen(_ menu: NSMenu) {
+        menuDisplay = (interaction.confirmMenuClick(NSApp.currentEvent) ?? interaction.screen).map(displayID)
+    }
+
+    private func menuCommandDisplay() -> CGDirectDisplayID? {
+        interaction.confirmMenuClick(NSApp.currentEvent).map(displayID) ?? menuDisplay ?? interaction.screen.map(displayID)
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
         interaction.stop()
@@ -155,6 +172,8 @@ import ServiceManagement
         add("截取操作屏", #selector(fullShot), to: menu)
         add("在操作屏框选或选窗口…", #selector(areaShot), to: menu)
         let keys = submenu("截图快捷键", in: menu)
+        let active = shortcuts.mode == .off ? "当前通过菜单截图" : "当前已注册 " + shortcuts.mode.title
+        add(active, nil, to: keys)
         for mode in ShortcutMode.allCases {
             add(mode.title, #selector(setKeys(_:)), to: keys, key: mode.rawValue, checked: desiredMode == mode)
         }
@@ -209,19 +228,10 @@ import ServiceManagement
 
     @objc private func setKeys(_ row: NSMenuItem) {
         guard let value = row.representedObject as? String, let mode = ShortcutMode(rawValue: value) else { return }
-        if mode != .off && !CGPreflightScreenCaptureAccess() {
-            prefs.set(value, forKey: Key.hotkeys)
-            requestCapture()
-            return
-        }
-        do {
-            try shortcuts.select(mode)
-            prefs.set(value, forKey: Key.hotkeys)
-            lastRequestedMode = mode
-            shortcutIssue = nil
-        } catch {
-            alert("无法启用这组快捷键", error.localizedDescription)
-        }
+        prefs.set(value, forKey: Key.hotkeys)
+        refresh()
+        if let shortcutIssue { alert("无法启用这组快捷键", shortcutIssue) }
+        else if mode != .off && !CGPreflightScreenCaptureAccess() { requestCapture() }
     }
 
     @objc private func showShortcutIssue() { if let shortcutIssue { alert("截图快捷键未启用", shortcutIssue) } }
@@ -246,7 +256,7 @@ import ServiceManagement
         }
     }
     @objc private func launched(_ note: Notification) {
-        if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication { following.watch(app) }
+        if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication { following.launched(app) }
     }
     @objc private func terminated(_ note: Notification) {
         if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
@@ -255,18 +265,28 @@ import ServiceManagement
         }
     }
     @objc private func screensChanged() {
-        interaction.invalidate(displays: NSScreen.screens.map(displayID))
-        screenshots.topologyChanged()
-        layout.topologyChanged()
+        let screens = NSScreen.screens.map { ScreenGeometry(id: displayID($0), frame: $0.frame, scale: $0.backingScaleFactor) }
+                                      .sorted { $0.id < $1.id }
+        if screens != desktop {
+            desktop = screens
+            menuDisplay = nil
+            dismissNotice()
+            interaction.invalidate(displays: screens.map(\.id))
+            screenshots.topologyChanged()
+            layout.topologyChanged()
+        }
         refresh()
     }
     @objc private func willSleep() {
         sleeping = true
+        dismissNotice()
+        desktop = []
         interaction.stop()
         interaction.invalidate(displays: [])
         following.setMonitoring(false)
         layout.sleeping = true
         screenshots.cancel()
+        refresh()
     }
     @objc private func didWake() {
         sleeping = false
@@ -275,9 +295,7 @@ import ServiceManagement
         screensChanged()
     }
     @objc private func summon() {
-        if let screen = interaction.screen {
-            sendWindow(to: screen)
-        }
+        if let id = menuCommandDisplay(), let screen = screenWithID(id) { sendWindow(to: screen) }
     }
     @objc private func sendToDisplay(_ row: NSMenuItem) {
         guard let value = row.representedObject as? String, let id = UInt32(value),
@@ -290,12 +308,19 @@ import ServiceManagement
         finder.move(window, to: screen, rescue: true)
     }
     @objc private func undo() { following.cancel(); finder.undo() }
-    @objc private func fullShot() { interaction.confirmMenuClick(NSApp.currentEvent); takeShot(area: false) }
-    @objc private func areaShot() { interaction.confirmMenuClick(NSApp.currentEvent); takeShot(area: true) }
-    private func takeShot(area: Bool) {
-        guard CGPreflightScreenCaptureAccess() else { requestCapture(); return }
-        following.cancel()
-        if let screen = interaction.screen { screenshots.begin(area: area, on: screen) }
+    @objc private func fullShot() { menuShot(.full) }
+    @objc private func areaShot() { menuShot(.area) }
+    private func menuShot(_ command: ScreenshotCommand) {
+        if let id = menuCommandDisplay() { takeShot(command, on: id, at: ProcessInfo.processInfo.systemUptime) }
+    }
+    private func takeShot(_ command: ScreenshotCommand, on display: CGDirectDisplayID, at time: TimeInterval) {
+        guard !sleeping else { return }
+        following.newInput(at: time)
+        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
+            privacy("Privacy_ScreenCapture")
+            return
+        }
+        screenshots.begin(command, on: display)
     }
     @objc private func toggleLogin() {
         do {
@@ -308,16 +333,26 @@ import ServiceManagement
     }
     @objc private func quit() { NSApplication.shared.terminate(nil) }
     private func alert(_ title: String, _ detail: String, on display: CGDirectDisplayID? = nil) {
+        let target = display ?? menuCommandDisplay()
+        guard let target, let screen = screenWithID(target) else { return }
+        dismissNotice()
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = detail
-        alert.addButton(withTitle: "好")
-        if let screen = NSScreen.screens.first(where: { displayID($0) == display }) ?? interaction.screen {
-            alert.layout()
-            let frame = alert.window.frame
-            alert.window.setFrameOrigin(CGPoint(x: screen.visibleFrame.midX - frame.width / 2,
-                                                y: screen.visibleFrame.midY - frame.height / 2))
-        }
-        alert.runModal()
+        let button = alert.addButton(withTitle: "好")
+        button.target = self
+        button.action = #selector(dismissNotice)
+        alert.layout()
+        let window = alert.window
+        let frame = window.frame
+        window.setFrameOrigin(CGPoint(x: screen.visibleFrame.midX - frame.width / 2,
+                                      y: screen.visibleFrame.midY - frame.height / 2))
+        window.level = .modalPanel
+        notice = alert
+        window.orderFrontRegardless()
+    }
+    @objc private func dismissNotice() {
+        notice?.window.orderOut(nil)
+        notice = nil
     }
 }

@@ -14,41 +14,55 @@ struct DisplayClick {
 }
 
 final class InteractionDisplay {
+    var inputBegan: ((DisplayClick) -> Void)?
     var began: ((DisplayClick) -> Bool)? // Native menus allow press–drag–release selection.
     var completed: ((DisplayClick) -> Void)?
-    var cancelled: (() -> Void)?
-    private var pending: (click: DisplayClick, gesture: ClickGesture, menu: Bool)?
+    var cancelled: ((DisplayClick) -> Void)?
+    var interrupted: (() -> Void)?
+    private final class Press {
+        let click: DisplayClick
+        var gesture: ClickGesture
+        var menu = false
+        init(_ click: DisplayClick) { self.click = click; gesture = ClickGesture(at: click.point) }
+    }
+    private var pending: Press?
+    private var epoch = 0
+    private var desktopSince: TimeInterval = 0
     private var memory = ClickDisplayMemory()
     private var global: Any?
     private var local: Any?
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
 
-    var screen: NSScreen? {
+    var screen: NSScreen? { screen(at: .infinity) }
+
+    func screen(at time: TimeInterval) -> NSScreen? {
+        guard time >= desktopSince else { return nil }
         let screens = NSScreen.screens
-        return resolve(in: screens, pointer: NSEvent.mouseLocation)
+        return resolve(in: screens, pointer: NSEvent.mouseLocation, at: time)
     }
 
-    func resolve(in screens: [NSScreen], pointer: CGPoint) -> NSScreen? {
+    func resolve(in screens: [NSScreen], pointer: CGPoint, at time: TimeInterval = .infinity) -> NSScreen? {
         // A menu action can fire during event tracking, before its mouse-up is dispatched.
         let pointerScreen = screens.first(where: { NSMouseInRect(pointer, $0.frame, false) })
-        let tracking = pending.flatMap { $0.menu || !$0.gesture.dragged ? $0.click.display : nil }
-        let target = memory.target(available: screens.map(displayID), tracking: tracking, pointer: pointerScreen.map(displayID))
+        let tracking = pending.flatMap { $0.click.timestamp <= time && ($0.menu || !$0.gesture.dragged) ? $0.click.display : nil }
+        let target = memory.target(available: screens.map(displayID), tracking: tracking, pointer: pointerScreen.map(displayID), at: time)
         return screens.first(where: { displayID($0) == target })
     }
 
-    func confirmMenuClick(_ event: NSEvent?) {
+    @discardableResult func confirmMenuClick(_ event: NSEvent?) -> NSScreen? {
         guard let event, [.leftMouseDown, .leftMouseUp, .rightMouseUp].contains(event.type),
               ProcessInfo.processInfo.systemUptime - event.timestamp < 0.5,
               let point = event.cgEvent?.location,
-              let screen = NSScreen.screens.first(where: { CGDisplayBounds(displayID($0)).contains(point) }) else { return }
-        memory.remember(displayID(screen))
+              let screen = NSScreen.screens.first(where: { CGDisplayBounds(displayID($0)).contains(point) }) else { return nil }
+        memory.remember(displayID(screen), at: event.timestamp)
+        return screen
     }
 
     func invalidate(displays: [CGDirectDisplayID]) {
-        pending = nil
+        interrupt()
+        desktopSince = ProcessInfo.processInfo.systemUptime
         memory.reconcile(displays)
-        cancelled?()
     }
 
     func start() {
@@ -64,17 +78,10 @@ final class InteractionDisplay {
                 if let context {
                     let owner = Unmanaged<InteractionDisplay>.fromOpaque(context).takeUnretainedValue()
                     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                        owner.pending = nil
-                        owner.cancelled?()
+                        owner.interrupt()
                         if let tap = owner.tap { CGEvent.tapEnable(tap: tap, enable: true) }
                     } else {
-                        // Leave the tap immediately; AX clients can be slow to answer.
-                        if let copy = event.copy() {
-                            CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) {
-                                owner.receive(type, event: copy)
-                            }
-                            CFRunLoopWakeUp(CFRunLoopGetMain())
-                        }
+                        owner.receive(type, event: event, deferred: true)
                     }
                 }
                 return Unmanaged.passUnretained(event)
@@ -98,34 +105,63 @@ final class InteractionDisplay {
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         if let tap { CFMachPortInvalidate(tap) }
         global = nil; local = nil; source = nil; tap = nil
+        interrupt()
+    }
+
+    private func interrupt() {
+        epoch &+= 1
         pending = nil
-        cancelled?()
+        interrupted?()
+    }
+
+    // Capture coordinates and the event timestamp in the input callback. Only work that
+    // can block on another application's AX server is deferred to the common run-loop modes.
+    private func route(deferred: Bool, _ work: @escaping () -> Void) {
+        guard deferred else { work(); return }
+        let current = epoch
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) { [weak self] in
+            if self?.epoch == current { work() }
+        }
+        CFRunLoopWakeUp(CFRunLoopGetMain())
     }
 
     private func receive(_ event: NSEvent) {
-        if let cg = event.cgEvent { receive(cg.type, event: cg) }
+        if let cg = event.cgEvent { receive(cg.type, event: cg, deferred: true) }
     }
 
-    func receive(_ type: CGEventType, event: CGEvent) {
+    func receive(_ type: CGEventType, event: CGEvent, deferred: Bool = false) {
         let point = event.location
         switch type {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
-            cancelled?()
+            if let previous = pending { route(deferred: deferred) { self.cancelled?(previous.click) } }
             pending = nil
             guard let screen = NSScreen.screens.first(where: { CGDisplayBounds(displayID($0)).contains(point) }) else { return }
             let click = DisplayClick(display: displayID(screen), point: point, timestamp: Double(event.timestamp) / 1e9,
                                      pid: pid_t(truncatingIfNeeded: event.getIntegerValueField(.eventTargetUnixProcessID)),
                                      button: Int(event.getIntegerValueField(.mouseEventButtonNumber)),
                                      count: Int(event.getIntegerValueField(.mouseEventClickState)), flags: event.flags)
-            pending = (click, ClickGesture(at: point), began?(click) ?? false)
+            let press = Press(click)
+            pending = press
+            inputBegan?(click)
+            route(deferred: deferred) { press.menu = self.began?(click) ?? false }
         case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
-            pending?.gesture.track(point)
+            guard let press = pending, !press.gesture.dragged,
+                  press.click.button == Int(event.getIntegerValueField(.mouseEventButtonNumber)) else { return }
+            press.gesture.track(point)
+            if press.gesture.dragged {
+                route(deferred: deferred) { if !press.menu { self.cancelled?(press.click) } }
+            }
         case .leftMouseUp, .rightMouseUp, .otherMouseUp:
             guard let p = pending, p.click.button == Int(event.getIntegerValueField(.mouseEventButtonNumber)) else { return }
             pending = nil
-            guard p.menu || p.gesture.qualifies(at: point, modified: false) else { cancelled?(); return }
-            memory.remember(p.click.display)
-            completed?(p.click)
+            let qualifies = p.gesture.qualifies(at: point, modified: false)
+            let time = Double(event.timestamp) / 1e9
+            if qualifies { memory.remember(p.click.display, at: time) }
+            route(deferred: deferred) {
+                guard qualifies || p.menu else { self.cancelled?(p.click); return }
+                if !qualifies { self.memory.remember(p.click.display, at: time) }
+                self.completed?(p.click)
+            }
         default: break
         }
     }

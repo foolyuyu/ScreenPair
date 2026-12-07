@@ -115,10 +115,12 @@ final class PreviewView: NSImageView, NSDraggingSource {
     var panel: NSPanel?
     var timeout: Timer?
     func close() { timeout?.invalidate(); panel?.orderOut(nil); panel = nil }
-    func show(_ image: CGImage, file: URL, screen: NSScreen) {
+    func show(_ image: CGImage, file: URL, screen: NSScreen, present: (NSPanel) -> Void) {
         close()
         let frame = previewFrame(in: screen.visibleFrame, image: CGSize(width: image.width, height: image.height))
-        let panel = NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let local = frame.offsetBy(dx: -screen.frame.minX, dy: -screen.frame.minY)
+        let panel = NSPanel(contentRect: local, styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: true, screen: screen)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
@@ -141,7 +143,7 @@ final class PreviewView: NSImageView, NSDraggingSource {
         panel.contentView = container
         panel.setFrame(frame, display: false)
         self.panel = panel
-        panel.orderFrontRegardless()
+        present(panel)
         timeout = Timer.scheduledTimer(withTimeInterval: 6, repeats: false) { [weak self, weak view] _ in
             MainActor.assumeIsolated { if view?.dragged != true { self?.close() } }
         }
