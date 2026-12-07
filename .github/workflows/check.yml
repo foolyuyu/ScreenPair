@@ -1,0 +1,12 @@
+name: Check
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift test
+      - run: ./scripts/package.sh --universal
+      - run: lipo -verify_arch arm64 x86_64 dist/ScreenPair.app/Contents/MacOS/ScreenPair
