@@ -78,6 +78,14 @@ final class LayoutRestore {
         sample()
     }
 
+    /// A user's newer action takes precedence over a reconnect still waiting for this window.
+    func claim(_ window: AXUIElement) {
+        guard let pid = processID(of: window) else { return }
+        let key = WindowHandle(pid: pid, element: window)
+        memory.finish(key)
+        attempts.removeValue(forKey: key)
+    }
+
     func terminated(pid: pid_t) {
         generation &+= 1
         memory.forget { $0.pid == pid }

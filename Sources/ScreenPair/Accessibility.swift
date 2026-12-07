@@ -46,20 +46,34 @@ func hitElement(at point: CGPoint) -> AXUIElement? {
     return first
 }
 
-func dockBundle(_ first: AXUIElement) -> String? {
-    var pid: pid_t = 0
-    guard AXUIElementGetPid(first, &pid) == .success,
-          NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.dock" else { return nil }
-    var candidate: AXUIElement? = first
-    for _ in 0..<5 {
-        guard let node = candidate else { break }
-        if attribute(node, kAXSubroleAttribute) as? String == "AXApplicationDockItem",
-           let url = attribute(node, kAXURLAttribute) as? URL {
-            return Bundle(url: url)?.bundleIdentifier
-        }
-        candidate = elementAttribute(node, kAXParentAttribute)
-    }
+enum DockDestination {
+    case application(String), restore, document(URL), other
+}
+
+func elementURL(_ element: AXUIElement) -> URL? {
+    let value = attribute(element, kAXURLAttribute)
+    if let url = value as? URL { return url }
+    if let text = value as? String { return URL(string: text) }
     return nil
+}
+
+func dockDestination(_ hit: AXUIElement) -> DockDestination? {
+    guard let pid = processID(of: hit),
+          NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.dock" else { return nil }
+    var current: AXUIElement? = hit
+    for _ in 0..<6 {
+        guard let node = current else { break }
+        switch attribute(node, kAXSubroleAttribute) as? String {
+        case kAXMinimizedWindowDockItemSubrole: return .restore
+        case kAXApplicationDockItemSubrole:
+            if let url = elementURL(node), let bundle = Bundle(url: url)?.bundleIdentifier { return .application(bundle) }
+        case kAXDocumentDockItemSubrole, kAXURLDockItemSubrole, kAXFolderDockItemSubrole:
+            if let url = elementURL(node) { return .document(url) }
+        default: break
+        }
+        current = elementAttribute(node, kAXParentAttribute)
+    }
+    return .other
 }
 
 func processID(of element: AXUIElement) -> pid_t? {
@@ -73,17 +87,27 @@ func applicationElement(_ pid: pid_t) -> AXUIElement {
     return element
 }
 
-func movable(_ window: AXUIElement, origin: AXUIElement? = nil) -> Bool {
-    WindowEligibility.shouldMove(
-        standard: attribute(window, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
+func movable(_ window: AXUIElement, panels: Bool = false) -> Bool {
+    let role = attribute(window, kAXSubroleAttribute) as? String
+    let panelRoles = [kAXDialogSubrole, kAXFloatingWindowSubrole, kAXSystemFloatingWindowSubrole, kAXApplicationDialogSubrole,
+                      kAXApplicationAlertDialogSubrole, kAXSystemDialogSubrole]
+    let customWindow = panels && (role == nil || role == kAXUnknownSubrole) && attribute(window, kAXRoleAttribute) as? String == kAXWindowRole
+    let movablePanel = panels && (customWindow || panelRoles.contains(role ?? ""))
+    if movablePanel {
+        var writable = DarwinBoolean(false)
+        guard AXUIElementIsAttributeSettable(window, kAXPositionAttribute as CFString, &writable) == .success,
+              writable.boolValue else { return false }
+    }
+    return WindowEligibility.shouldMove(
+        standard: role == kAXStandardWindowSubrole || movablePanel,
         minimized: attribute(window, kAXMinimizedAttribute) as? Bool == true,
         fullscreen: attribute(window, "AXFullScreen") as? Bool == true,
-        isOrigin: origin.map { CFEqual($0, window) } ?? false
+        isOrigin: false
     )
 }
 
-@discardableResult func place(_ window: AXUIElement, at frame: CGRect) -> Bool {
-    guard movable(window), let current = windowFrame(window) else { return false }
+@discardableResult func place(_ window: AXUIElement, at frame: CGRect, panels: Bool = false) -> Bool {
+    guard movable(window, panels: panels), let current = windowFrame(window) else { return false }
     if near(current, frame) { return true }
     var point = frame.origin
     var size = frame.size
@@ -98,34 +122,39 @@ func movable(_ window: AXUIElement, origin: AXUIElement? = nil) -> Bool {
 }
 
 final class WindowMover {
-    private struct Move { let window: AXUIElement; let frame: CGRect; let display: Display }
+    private struct Move { let window: AXUIElement; let frame: CGRect; let display: Display; let panels: Bool }
     private var history: [Move] = []
+    var didPlace: ((AXUIElement) -> Void)?
     var canUndo: Bool { !history.isEmpty }
 
-    func move(_ window: AXUIElement, to screen: NSScreen, rescue: Bool = false) {
+    @discardableResult func move(_ window: AXUIElement, to screen: NSScreen, rescue: Bool = false, panels: Bool = false) -> Bool {
         let target = displayInfo(screen)
         let displays = NSScreen.screens.map(displayInfo)
-        guard let frame = windowFrame(window) else { return }
+        guard movable(window, panels: panels), let frame = windowFrame(window) else { return false }
         guard let source = Display.containingMost(of: frame, in: displays) else {
-            place(window, at: target.centeredFrame(for: frame.size))
-            return
+            let moved = place(window, at: target.centeredFrame(for: frame.size), panels: panels)
+            if moved { didPlace?(window) }
+            return moved
         }
         if source.id == target.id {
             if rescue, !Display.titleBarReachable(frame, on: displays) {
-                place(window, at: target.centeredFrame(for: frame.size))
+                guard place(window, at: target.centeredFrame(for: frame.size), panels: panels) else { return false }
             }
-            return
+            didPlace?(window)
+            return true
         }
-        guard place(window, at: target.fit(frame, from: source)) else { return }
-        history.append(Move(window: window, frame: frame, display: source))
+        guard place(window, at: target.fit(frame, from: source), panels: panels) else { return false }
+        didPlace?(window)
+        history.append(Move(window: window, frame: frame, display: source, panels: panels))
         if history.count > 12 { history.removeFirst() }
+        return true
     }
 
     func undo() {
         let displays = NSScreen.screens.map(displayInfo)
         while let last = history.popLast() {
             guard let destination = displays.first(where: { $0.id == last.display.id }) else { continue }
-            if place(last.window, at: destination.restoring(last.frame, from: last.display)) { return }
+            if place(last.window, at: destination.restoring(last.frame, from: last.display), panels: last.panels) { didPlace?(last.window); return }
         }
     }
 }

@@ -1,0 +1,57 @@
+import AppKit
+
+/// Keep restore notifications subscribed before the Dock handles a click. A minimized Dock
+/// tile belongs to the Dock, while the exact restored AX window belongs to another process.
+final class WindowEvents {
+    private var observers: [pid_t: AXObserver] = [:]
+    private(set) var minimized = Set<AXUIElement>()
+    var received: ((pid_t, AXUIElement, String) -> Void)?
+
+    func watch(_ pid: pid_t) {
+        guard pid != getpid(), observers[pid] == nil else { return }
+        var observer: AXObserver?
+        let callback: AXObserverCallback = { _, element, notification, context in
+            guard let context, let pid = processID(of: element) else { return }
+            let owner = Unmanaged<WindowEvents>.fromOpaque(context).takeUnretainedValue()
+            switch notification as String {
+            case kAXWindowMiniaturizedNotification: owner.minimized.insert(element)
+            case kAXWindowDeminiaturizedNotification: owner.minimized.remove(element)
+            default: break
+            }
+            owner.received?(pid, element, notification as String)
+        }
+        guard AXObserverCreate(pid, callback, &observer) == .success, let observer else { return }
+        let app = applicationElement(pid)
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        var subscribed = false
+        for name in [kAXWindowCreatedNotification, kAXSheetCreatedNotification, kAXWindowDeminiaturizedNotification,
+                     kAXWindowMiniaturizedNotification, kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification,
+                     kAXMenuOpenedNotification, kAXMenuItemSelectedNotification] {
+            if AXObserverAddNotification(observer, app, name as CFString, context) == .success { subscribed = true }
+        }
+        guard subscribed else { return }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        observers[pid] = observer
+        // A window may already be minimized when ScreenPair starts. Seed once, off the input path.
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+            let initial = windows.filter { attribute($0, kAXMinimizedAttribute) as? Bool == true }
+            DispatchQueue.main.async {
+                guard let self, self.observers[pid] === observer else { return }
+                for w in initial where attribute(w, kAXMinimizedAttribute) as? Bool == true { self.minimized.insert(w) }
+            }
+        }
+    }
+
+    func remove(_ pid: pid_t) {
+        minimized = minimized.filter { window in processID(of: window).map { $0 != pid } ?? false }
+        if let observer = observers.removeValue(forKey: pid) {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
+        }
+    }
+
+    func stop() {
+        minimized.removeAll()
+        for pid in Array(observers.keys) { remove(pid) }
+    }
+}

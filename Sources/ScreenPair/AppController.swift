@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import OSLog
 import ServiceManagement
 
 @MainActor final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -7,6 +8,7 @@ import ServiceManagement
     private let finder = WindowMover()
     private lazy var following = WindowFollowing(mover: finder, excluded: isExcluded)
     private lazy var layout = LayoutRestore(excluded: isExcluded)
+    private let interaction = InteractionDisplay()
     private let screenshots = Screenshots()
     private let shortcuts = ScreenshotShortcuts()
     private let menu = NSMenu()
@@ -14,6 +16,9 @@ import ServiceManagement
     private var lastRegularApp: NSRunningApplication?
     private var shortcutIssue: String?
     private var lastRequestedMode: ShortcutMode?
+    private var lastTrust: Bool?
+    private var lastStatus: String?
+    private let statusLog = Logger(subsystem: "io.github.foolyuyu.ScreenPair", category: "status")
     private var sleeping = false
     private var refreshTimer: Timer?
 
@@ -34,6 +39,8 @@ import ServiceManagement
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Bound AX queries even for elements returned by hit testing in an unresponsive app.
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.18)
         prefs.register(defaults: [Key.dock: true, Key.within: true, Key.finder: true, Key.restore: true])
         let barItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         barItem.button?.image = NSImage(systemSymbolName: "display.2", accessibilityDescription: "ScreenPair 双屏设置")
@@ -43,10 +50,20 @@ import ServiceManagement
         barItem.menu = menu
         item = barItem
         shortcuts.action = { [weak self] id in self?.takeShot(area: id == 4) }
-        screenshots.errorHandler = { [weak self] error in self?.alert("截图未完成", error.localizedDescription) }
+        screenshots.errorHandler = { [weak self] error, display in self?.alert("截图未完成", error.localizedDescription, on: display) }
+        following.commandDisplay = { [weak self] in self?.interaction.screen.map(displayID) }
+        finder.didPlace = { [weak self] window in self?.layout.claim(window) }
+        interaction.began = { [weak self] click in self?.following.begin(click) ?? false }
+        interaction.completed = { [weak self] _ in self?.following.finishClick() }
+        interaction.cancelled = { [weak self] in self?.following.cancel() }
+        screenshots.preview.willOpen = { [weak self] url, reveal, display in
+            if let target = OpenTarget.forURL(url, reveal: reveal) { self?.following.opening(target, on: display) }
+        }
+        interaction.start()
 
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(activated(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(launched(_:)), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
         workspace.addObserver(self, selector: #selector(terminated(_:)), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         workspace.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
         workspace.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
@@ -64,7 +81,13 @@ import ServiceManagement
     }
 
     private func refresh() {
-        let windowsOn = AXIsProcessTrusted() && !sleeping && !prefs.bool(forKey: Key.paused)
+        let trusted = AXIsProcessTrusted()
+        if !sleeping, let lastTrust, trusted != lastTrust {
+            interaction.stop()
+            interaction.start()
+        }
+        lastTrust = trusted
+        let windowsOn = trusted && !sleeping && !prefs.bool(forKey: Key.paused)
         following.dock = prefs.bool(forKey: Key.dock)
         following.withinApps = prefs.bool(forKey: Key.within)
         following.fromFinder = prefs.bool(forKey: Key.finder)
@@ -77,15 +100,37 @@ import ServiceManagement
             catch { shortcutIssue = error.localizedDescription }
             lastRequestedMode = mode
         }
+        let windowStatus: String
+        if !trusted { windowStatus = "需要辅助功能权限" }
+        else if prefs.bool(forKey: Key.paused) { windowStatus = "已暂停" }
+        else if NSScreen.screens.count < 2 { windowStatus = "等待第二块屏" }
+        else { windowStatus = "已启用" }
+        let captureStatus = shortcutIssue != nil ? "快捷键冲突" :
+            (wanted == .off ? "菜单截图" : (mode == .off ? "需要录屏权限" : mode.title))
+        let status = "ScreenPair · 窗口跟随" + windowStatus + " · 截图" + captureStatus
+        if status != lastStatus {
+            lastStatus = status
+            item?.button?.toolTip = status
+            item?.button?.setAccessibilityHelp(status)
+            statusLog.notice("\(status, privacy: .public)")
+        }
+    }
+
+    func menuWillOpen(_ menu: NSMenu) { interaction.confirmMenuClick(NSApp.currentEvent) }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        interaction.stop()
+        following.setMonitoring(false)
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        add("ScreenPair · \(NSScreen.screens.count) 块屏幕", nil, to: menu)
+        let destination = interaction.screen?.localizedName ?? "等待显示器"
+        add("操作屏 · \(destination)", nil, to: menu)
         if !AXIsProcessTrusted() { add("允许移动窗口…", #selector(requestAccessibility), to: menu) }
         add("暂停自动移动和布局恢复", #selector(toggleRule(_:)), to: menu, key: Key.paused, checked: prefs.bool(forKey: Key.paused))
         let rules = submenu("窗口规则", in: menu)
-        for (key, title) in [(Key.dock, "从程序坞召回当前窗口"), (Key.within, "应用内打开的窗口跟随点击"),
+        for (key, title) in [(Key.dock, "程序坞打开或还原窗口时跟随点击"), (Key.within, "应用操作打开的窗口和对话框跟随点击"),
                              (Key.finder, "访达双击文件时跟随到打开它的应用"), (Key.restore, "接回显示器时恢复两块屏的布局")] {
             add(title, #selector(toggleRule(_:)), to: rules, key: key, checked: prefs.bool(forKey: key))
         }
@@ -97,7 +142,7 @@ import ServiceManagement
         for (id, name) in apps.sorted(by: { $0.value.localizedStandardCompare($1.value) == .orderedAscending }) {
             add(name, #selector(toggleApp(_:)), to: excluded, key: id, checked: isExcluded(id))
         }
-        add("将当前窗口移到指针所在屏", #selector(summon), to: menu).isEnabled = AXIsProcessTrusted()
+        add("将当前窗口移到操作屏", #selector(summon), to: menu).isEnabled = AXIsProcessTrusted()
         if NSScreen.screens.count > 1 {
             let displays = submenu("将当前窗口送到…", in: menu)
             for screen in NSScreen.screens {
@@ -107,8 +152,8 @@ import ServiceManagement
         }
         add("撤销上一次跨屏移动", #selector(undo), to: menu).isEnabled = finder.canUndo
         menu.addItem(.separator())
-        add("截取指针所在屏", #selector(fullShot), to: menu)
-        add("在当前屏框选或选窗口…", #selector(areaShot), to: menu)
+        add("截取操作屏", #selector(fullShot), to: menu)
+        add("在操作屏框选或选窗口…", #selector(areaShot), to: menu)
         let keys = submenu("截图快捷键", in: menu)
         for mode in ShortcutMode.allCases {
             add(mode.title, #selector(setKeys(_:)), to: keys, key: mode.rawValue, checked: desiredMode == mode)
@@ -155,7 +200,11 @@ import ServiceManagement
         if values.removeValue(forKey: id) == nil { values[id] = row.title }
         prefs.set(values, forKey: Key.exclusions)
         following.cancel()
-        for app in NSRunningApplication.runningApplications(withBundleIdentifier: id) { layout.terminated(pid: app.processIdentifier) }
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: id) {
+            layout.terminated(pid: app.processIdentifier)
+            if isExcluded(id) { following.terminated(app.processIdentifier) }
+            else { following.watch(app) }
+        }
     }
 
     @objc private func setKeys(_ row: NSMenuItem) {
@@ -191,30 +240,42 @@ import ServiceManagement
 
     @objc private func activated(_ note: Notification) {
         if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-           app.activationPolicy == .regular { lastRegularApp = app }
+           app.activationPolicy == .regular {
+            lastRegularApp = app
+            following.activated(app)
+        }
+    }
+    @objc private func launched(_ note: Notification) {
+        if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication { following.watch(app) }
     }
     @objc private func terminated(_ note: Notification) {
-        if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication { layout.terminated(pid: app.processIdentifier) }
+        if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+            following.terminated(app.processIdentifier)
+            layout.terminated(pid: app.processIdentifier)
+        }
     }
     @objc private func screensChanged() {
-        following.cancel()
+        interaction.invalidate(displays: NSScreen.screens.map(displayID))
         screenshots.topologyChanged()
         layout.topologyChanged()
         refresh()
     }
     @objc private func willSleep() {
         sleeping = true
+        interaction.stop()
+        interaction.invalidate(displays: [])
         following.setMonitoring(false)
         layout.sleeping = true
         screenshots.cancel()
     }
     @objc private func didWake() {
         sleeping = false
+        interaction.start()
         layout.sleeping = false
         screensChanged()
     }
     @objc private func summon() {
-        if let screen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }) {
+        if let screen = interaction.screen {
             sendWindow(to: screen)
         }
     }
@@ -229,12 +290,12 @@ import ServiceManagement
         finder.move(window, to: screen, rescue: true)
     }
     @objc private func undo() { following.cancel(); finder.undo() }
-    @objc private func fullShot() { takeShot(area: false) }
-    @objc private func areaShot() { takeShot(area: true) }
+    @objc private func fullShot() { interaction.confirmMenuClick(NSApp.currentEvent); takeShot(area: false) }
+    @objc private func areaShot() { interaction.confirmMenuClick(NSApp.currentEvent); takeShot(area: true) }
     private func takeShot(area: Bool) {
         guard CGPreflightScreenCaptureAccess() else { requestCapture(); return }
         following.cancel()
-        screenshots.begin(area: area)
+        if let screen = interaction.screen { screenshots.begin(area: area, on: screen) }
     }
     @objc private func toggleLogin() {
         do {
@@ -246,11 +307,17 @@ import ServiceManagement
         } catch { alert("无法更改登录项", error.localizedDescription) }
     }
     @objc private func quit() { NSApplication.shared.terminate(nil) }
-    private func alert(_ title: String, _ detail: String) {
+    private func alert(_ title: String, _ detail: String, on display: CGDirectDisplayID? = nil) {
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = detail
         alert.addButton(withTitle: "好")
+        if let screen = NSScreen.screens.first(where: { displayID($0) == display }) ?? interaction.screen {
+            alert.layout()
+            let frame = alert.window.frame
+            alert.window.setFrameOrigin(CGPoint(x: screen.visibleFrame.midX - frame.width / 2,
+                                                y: screen.visibleFrame.midY - frame.height / 2))
+        }
         alert.runModal()
     }
 }

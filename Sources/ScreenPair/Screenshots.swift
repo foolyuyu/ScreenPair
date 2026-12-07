@@ -5,7 +5,7 @@ import AppKit
     private var picker: SelectionPanel?
     private var selectingDisplay: CGDirectDisplayID?
     private var request = 0
-    var errorHandler: ((Error) -> Void)?
+    var errorHandler: ((Error, CGDirectDisplayID) -> Void)?
 
     func topologyChanged() {
         if let id = selectingDisplay, !NSScreen.screens.contains(where: { displayID($0) == id }) { cancel() }
@@ -22,8 +22,7 @@ import AppKit
         selectingDisplay = nil
     }
 
-    func begin(area: Bool) {
-        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }) else { return }
+    func begin(area: Bool, on screen: NSScreen) {
         request &+= 1
         cancel()
         preview.close()
@@ -53,7 +52,7 @@ import AppKit
                     }
                 }
             } catch {
-                errorHandler?(error)
+                errorHandler?(error, target.id)
             }
         }
     }

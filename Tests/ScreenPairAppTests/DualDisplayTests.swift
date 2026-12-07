@@ -10,16 +10,20 @@ final class DualDisplayTests: XCTestCase {
         let windows: [FixtureWindow]
     }
 
-    @MainActor private func startFixture() async throws -> Fixture {
+    @MainActor private func startFixture(dockTile: Bool = false, requiresTwo: Bool = true) async throws -> Fixture {
         guard let program = ProcessInfo.processInfo.environment["SCREENPAIR_FIXTURE"] else {
-            throw XCTSkip("Run scripts/test-displays.sh to exercise two attached displays")
+            throw XCTSkip("Run scripts/test-displays.sh to enable the native fixture")
         }
-        guard NSScreen.screens.count >= 2 else { throw XCTSkip("Two extended displays are required") }
+        if (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true {
+            throw XCTSkip("The locked desktop cannot expose the fixture's AX windows or pixels")
+        }
+        guard !NSScreen.screens.isEmpty && (!requiresTwo || NSScreen.screens.count >= 2) else { throw XCTSkip("Two extended displays are required") }
         let metadata = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: metadata) }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: program)
         process.arguments = [metadata.path]
+        if dockTile { process.environment = ProcessInfo.processInfo.environment.merging(["SCREENPAIR_DOCK_TILE": "1"]) { _, b in b } }
         try process.run()
         do {
             for _ in 0..<70 {
@@ -62,15 +66,15 @@ final class DualDisplayTests: XCTestCase {
         guard ProcessInfo.processInfo.environment["SCREENPAIR_FIXTURE"] != nil, AXIsProcessTrusted() else {
             throw XCTSkip("Opt-in test requires Accessibility permission")
         }
-        let fixture = try await startFixture()
+        let fixture = try await startFixture(requiresTwo: false)
         defer { fixture.process.terminate() }
         let app = applicationElement(fixture.process.processIdentifier)
         let windows = try XCTUnwrap(attribute(app, kAXWindowsAttribute) as? [AXUIElement])
         let window = try XCTUnwrap(windows.first)
         let file = URL(fileURLWithPath: "/example-fixture.pdf")
-        XCTAssertFalse(FinderHandoff(bundle: "fixture", document: file, existing: windows, baselineKnown: true).accepts(window))
-        XCTAssertFalse(FinderHandoff(bundle: "fixture", document: file, existing: [], baselineKnown: false).accepts(window))
-        XCTAssertTrue(FinderHandoff(bundle: "fixture", document: file, existing: [], baselineKnown: true).accepts(window))
+        XCTAssertFalse(OpenTarget(bundle: "fixture", document: file, existing: windows, baselineKnown: true).accepts(window))
+        XCTAssertFalse(OpenTarget(bundle: "fixture", document: file, existing: [], baselineKnown: false).accepts(window))
+        XCTAssertTrue(OpenTarget(bundle: "fixture", document: file, existing: [], baselineKnown: true).accepts(window))
     }
 
     @MainActor func testWindowCaptureOnEachPhysicalDisplay() async throws {
@@ -91,10 +95,207 @@ final class DualDisplayTests: XCTestCase {
             XCTAssertEqual(image.width, Int((local.width * screen.backingScaleFactor).rounded()))
             XCTAssertEqual(image.height, Int((local.height * screen.backingScaleFactor).rounded()))
             let bitmap = NSBitmapImageRep(cgImage: image)
-            let sample = try XCTUnwrap(bitmap.colorAt(x: image.width / 2, y: image.height / 2)?.usingColorSpace(.deviceRGB))
+            let sample = try XCTUnwrap(bitmap.colorAt(x: image.width * 4 / 5, y: image.height / 2)?.usingColorSpace(.deviceRGB))
             XCTAssertGreaterThan(sample.alphaComponent, 0.8)
             if index == 0 { XCTAssertGreaterThan(sample.redComponent, sample.greenComponent + 0.2) }
             else { XCTAssertGreaterThan(sample.greenComponent, sample.redComponent + 0.2) }
         }
+    }
+}
+
+extension DualDisplayTests {
+    @MainActor private func waitFor<T>(_ description: String, _ read: () -> T?) async throws -> T {
+        for _ in 0..<70 {
+            if let value = read() { return value }
+            try await Task.sleep(nanoseconds: 70_000_000)
+        }
+        throw FixtureError.missing(description)
+    }
+
+    private enum FixtureError: Error { case missing(String) }
+
+    private func namedWindow(_ name: String, in app: AXUIElement) -> AXUIElement? {
+        let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        return windows.first { attribute($0, kAXTitleAttribute) as? String == name }
+    }
+
+    private func click(on display: CGDirectDisplayID, pid: pid_t) -> DisplayClick {
+        let bounds = CGDisplayBounds(display)
+        return DisplayClick(display: display, point: CGPoint(x: bounds.midX, y: bounds.midY),
+                            timestamp: ProcessInfo.processInfo.systemUptime, pid: pid, button: 0, count: 1, flags: [])
+    }
+
+    private func descendant(_ element: AXUIElement, depth: Int, matches: (AXUIElement) -> Bool) -> AXUIElement? {
+        if matches(element) { return element }
+        guard depth > 0 else { return nil }
+        for child in attribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? [] {
+            if let found = descendant(child, depth: depth - 1, matches: matches) { return found }
+        }
+        return nil
+    }
+
+    @MainActor func testDockRestorationRoutesOnlyTheUnminimizedWindowBackToTheLaptop() async throws {
+        guard ProcessInfo.processInfo.environment["SCREENPAIR_FIXTURE"] != nil, AXIsProcessTrusted() else {
+            throw XCTSkip("Opt-in test requires Accessibility permission")
+        }
+        let fixture = try await startFixture(dockTile: true, requiresTwo: false)
+        defer { fixture.process.terminate() }
+        let owner = try XCTUnwrap(NSRunningApplication(processIdentifier: fixture.process.processIdentifier))
+        let app = applicationElement(owner.processIdentifier)
+        let id = try XCTUnwrap(owner.bundleIdentifier)
+        let target = fixture.windows[0].display
+        let window = try XCTUnwrap(namedWindow("ScreenPair test 1", in: app))
+        let sibling = try XCTUnwrap(namedWindow("ScreenPair test 0", in: app))
+        let siblingFrame = try XCTUnwrap(windowFrame(sibling))
+        let mover = WindowMover()
+        var handled = Set<AXUIElement>()
+        mover.didPlace = { handled.insert($0) }
+        let following = WindowFollowing(mover: mover, excluded: { $0 != id })
+        following.setMonitoring(true, applications: [owner])
+        defer { following.setMonitoring(false) }
+        XCTAssertEqual(AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue), .success)
+        let dock = try XCTUnwrap(NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first)
+        let dockAX = applicationElement(dock.processIdentifier)
+        var tile: AXUIElement?
+        if !((UserDefaults(suiteName: "com.apple.dock")?.bool(forKey: "minimize-to-application")) ?? false) {
+            tile = try await waitFor("fixture's minimized Dock item") {
+                descendant(dockAX, depth: 3) {
+                    attribute($0, kAXSubroleAttribute) as? String == kAXMinimizedWindowDockItemSubrole &&
+                        (attribute($0, kAXTitleAttribute) as? String)?.contains("ScreenPair test 1") == true
+                }
+            }
+            guard case .restore = tile.flatMap(dockDestination) else { return XCTFail("Wrong Dock role") }
+        }
+        // The real Dock tile supplies its role. Inject only a source display, never a desktop mouse event.
+        _ = following.begin(click(on: target, pid: dock.processIdentifier), hit: tile)
+        XCTAssertEqual(AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse), .success)
+        following.finishClick()
+        let _: Bool = try await waitFor("restored AX window on the clicked display") {
+            guard handled.contains(window), let frame = windowFrame(window), CGDisplayBounds(target).contains(frame) else { return nil }
+            return true
+        }
+        XCTAssertFalse(handled.contains(sibling))
+        XCTAssertTrue(near(try XCTUnwrap(windowFrame(sibling)), siblingFrame))
+    }
+
+    @MainActor func testButtonOpensAMovablePanelOnItsSourceScreen() async throws {
+        try await checkPanelFromCommand(.button)
+    }
+
+    @MainActor func testAppMenuWithoutAContainingWindowRoutesItsPanel() async throws {
+        try await checkPanelFromCommand(.menu)
+    }
+
+    @MainActor func testAppCanHandleAWebLinkInItsOwnPlayer() async throws {
+        try await checkPanelFromCommand(.link)
+    }
+
+    private enum PanelCommand { case button, menu, link }
+
+    @MainActor private func checkPanelFromCommand(_ command: PanelCommand) async throws {
+        guard ProcessInfo.processInfo.environment["SCREENPAIR_FIXTURE"] != nil, AXIsProcessTrusted() else {
+            throw XCTSkip("Opt-in test requires Accessibility permission")
+        }
+        let fixture = try await startFixture(dockTile: command == .menu, requiresTwo: false)
+        defer { fixture.process.terminate() }
+        let owner = try XCTUnwrap(NSRunningApplication(processIdentifier: fixture.process.processIdentifier))
+        let id = try XCTUnwrap(owner.bundleIdentifier)
+        let app = applicationElement(owner.processIdentifier)
+        let first = try XCTUnwrap(namedWindow("ScreenPair test 0", in: app))
+        let second = try XCTUnwrap(namedWindow("ScreenPair test 1", in: app))
+        let original = try XCTUnwrap(windowFrame(second))
+        let source = fixture.windows[0].display
+        let control: AXUIElement
+        var allowed = Set([id])
+        if command == .menu {
+            let menu = try XCTUnwrap(elementAttribute(app, kAXMenuBarAttribute))
+            control = try XCTUnwrap(descendant(menu, depth: 5) {
+                attribute($0, kAXRoleAttribute) as? String == kAXMenuItemRole &&
+                attribute($0, kAXTitleAttribute) as? String == "Show test panel"
+            })
+        } else {
+            control = try XCTUnwrap(descendant(first, depth: 4) {
+                attribute($0, kAXRoleAttribute) as? String == (command == .link ? NSAccessibility.Role.link.rawValue : kAXButtonRole) &&
+                attribute($0, kAXTitleAttribute) as? String == (command == .link ? "Play fixture video" : "Show test panel")
+            })
+            if command == .link {
+                let browser = try XCTUnwrap(OpenTarget.from(hit: control, finder: false))
+                XCTAssertTrue(browser.isWebLink)
+                XCTAssertNotEqual(browser.bundle, id)
+                allowed.insert(browser.bundle)
+            }
+        }
+        let mover = WindowMover()
+        var handled = Set<AXUIElement>()
+        mover.didPlace = { handled.insert($0) }
+        let following = WindowFollowing(mover: mover, excluded: { !allowed.contains($0) })
+        following.setMonitoring(true, applications: [owner])
+        defer { following.setMonitoring(false) }
+        XCTAssertEqual(following.begin(click(on: source, pid: owner.processIdentifier), hit: control), command == .menu)
+        following.finishClick()
+        XCTAssertEqual(AXUIElementPerformAction(control, kAXPressAction as CFString), .success)
+        let panel = try await waitFor("new test panel") { namedWindow("ScreenPair fixture panel", in: app) }
+        var writable = DarwinBoolean(false)
+        _ = AXUIElementIsAttributeSettable(panel, kAXPositionAttribute as CFString, &writable)
+        XCTAssertTrue(movable(panel, panels: true), "Fixture panel role \(String(describing: attribute(panel, kAXRoleAttribute))), subrole \(String(describing: attribute(panel, kAXSubroleAttribute))), writable \(writable.boolValue)")
+        let _: Bool = try await waitFor("panel moved to command display") {
+            guard handled.contains(panel), let frame = windowFrame(panel), CGDisplayBounds(source).contains(frame) else { return nil }
+            return true
+        }
+        XCTAssertFalse(handled.contains(second))
+        XCTAssertTrue(near(try XCTUnwrap(windowFrame(second)), original))
+    }
+
+    @MainActor func testInlineActionAndCancelledGestureLeaveExistingWindowsInPlace() async throws {
+        guard ProcessInfo.processInfo.environment["SCREENPAIR_FIXTURE"] != nil, AXIsProcessTrusted() else {
+            throw XCTSkip("Opt-in test requires Accessibility permission")
+        }
+        let fixture = try await startFixture(requiresTwo: false)
+        defer { fixture.process.terminate() }
+        let pid = fixture.process.processIdentifier
+        let owner = try XCTUnwrap(NSRunningApplication(processIdentifier: pid))
+        let id = try XCTUnwrap(owner.bundleIdentifier)
+        let app = applicationElement(pid)
+        let first = try XCTUnwrap(namedWindow("ScreenPair test 0", in: app))
+        let mark = try XCTUnwrap(descendant(first, depth: 4) { attribute($0, kAXTitleAttribute) as? String == "Mark item" })
+        let show = try XCTUnwrap(descendant(first, depth: 4) { attribute($0, kAXTitleAttribute) as? String == "Show test panel" })
+        let mover = WindowMover()
+        var placements = 0
+        mover.didPlace = { _ in placements += 1 }
+        let following = WindowFollowing(mover: mover, excluded: { $0 != id })
+        following.setMonitoring(true, applications: [owner])
+        defer { following.setMonitoring(false) }
+        let origin = click(on: fixture.windows[0].display, pid: pid)
+        _ = following.begin(origin, hit: mark)
+        XCTAssertEqual(AXUIElementPerformAction(mark, kAXPressAction as CFString), .success)
+        following.finishClick()
+        let _: Bool = try await waitFor("inline action finished") {
+            attribute(mark, kAXTitleAttribute) as? String == "Item marked" ? true : nil
+        }
+        try await Task.sleep(nanoseconds: 400_000_000)
+        XCTAssertEqual(placements, 0)
+        _ = following.begin(click(on: origin.display, pid: pid), hit: show)
+        following.cancel()
+        following.finishClick()
+        XCTAssertEqual(AXUIElementPerformAction(show, kAXPressAction as CFString), .success)
+        _ = try await waitFor("panel after cancellation") { namedWindow("ScreenPair fixture panel", in: app) }
+        try await Task.sleep(nanoseconds: 400_000_000)
+        XCTAssertEqual(placements, 0)
+    }
+
+    @MainActor func testCaptureOriginSurvivesPointerMovingToTheOtherActualScreen() throws {
+        let screens = NSScreen.screens
+        guard screens.count == 2 else { throw XCTSkip("Two displays required") }
+        let history = InteractionDisplay()
+        let first = screens[0], second = screens[1]
+        let rect = CGDisplayBounds(displayID(second))
+        for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+            let event = try XCTUnwrap(CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: CGPoint(x: rect.midX, y: rect.midY), mouseButton: .left))
+            history.receive(type, event: event)
+        }
+        let origin = try XCTUnwrap(history.resolve(in: screens, pointer: CGPoint(x: first.frame.midX, y: first.frame.midY)))
+        XCTAssertEqual(displayID(origin), displayID(second))
+        let preview = previewFrame(in: origin.visibleFrame, image: CGSize(width: 800, height: 600))
+        XCTAssertTrue(second.frame.contains(preview))
     }
 }

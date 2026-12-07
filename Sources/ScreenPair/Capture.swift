@@ -69,6 +69,7 @@ func save(_ image: CGImage, to destination: URL? = nil, at date: Date = Date()) 
 final class PreviewView: NSImageView, NSDraggingSource {
     var url: URL?
     var dismiss: (() -> Void)?
+    var willOpen: ((URL, Bool) -> Void)?
     var dragged = false
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -86,6 +87,7 @@ final class PreviewView: NSImageView, NSDraggingSource {
     }
     @objc private func revealFile() {
         guard let url else { return }
+        willOpen?(url, true)
         NSWorkspace.shared.activateFileViewerSelecting([url])
         dismiss?()
     }
@@ -93,6 +95,7 @@ final class PreviewView: NSImageView, NSDraggingSource {
     override func mouseDown(with event: NSEvent) { dragged = false }
     override func mouseUp(with event: NSEvent) {
         guard !dragged, let url else { return }
+        willOpen?(url, false)
         NSWorkspace.shared.open(url)
         dismiss?()
     }
@@ -108,6 +111,7 @@ final class PreviewView: NSImageView, NSDraggingSource {
 }
 
 @MainActor final class Preview {
+    var willOpen: ((URL, Bool, CGDirectDisplayID) -> Void)?
     var panel: NSPanel?
     var timeout: Timer?
     func close() { timeout?.invalidate(); panel?.orderOut(nil); panel = nil }
@@ -130,6 +134,8 @@ final class PreviewView: NSImageView, NSDraggingSource {
         view.image = NSImage(cgImage: image, size: CGSize(width: CGFloat(image.width) * scale, height: CGFloat(image.height) * scale))
         view.imageScaling = .scaleProportionallyUpOrDown
         view.url = file
+        let previewDisplay = displayID(screen)
+        view.willOpen = { [weak self] url, reveal in self?.willOpen?(url, reveal, previewDisplay) }
         view.dismiss = { [weak self] in self?.close() }
         container.addSubview(view)
         panel.contentView = container

@@ -39,6 +39,14 @@ final class LayoutMemoryTests: XCTestCase {
         XCTAssertEqual(memory.observe(displays: [a, b], windows: coincident, settled: true)[2], placement(1200, b).frame)
     }
 
+    func testExplicitMoveDuringReconnectClaimsOnlyItsWindow() {
+        var memory = unplug()
+        _ = memory.observe(displays: [a, b], windows: [:], settled: false)
+        memory.finish(2)
+        let current = [1: placement(210, a), 2: placement(350, a)]
+        XCTAssertEqual(memory.observe(displays: [a, b], windows: current, settled: true), [1: placement(100, a).frame])
+    }
+
     func testDifferentMonitorDoesNotConsumeOriginalLayout() {
         var memory = unplug()
         let c = Display(id: "projector", frame: b.frame, usable: b.usable)
