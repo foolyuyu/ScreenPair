@@ -4,6 +4,37 @@ import ScreenPairCore
 import ImageIO
 import UniformTypeIdentifiers
 
+/// A successful ScreenCaptureKit read is stronger evidence than a cached Core Graphics
+/// preflight. Discard that evidence when the OS reports a permission change.
+struct CaptureAccess {
+    private var preflight: Bool?
+    private(set) var verified: Bool?
+    var available: Bool { verified ?? preflight ?? false }
+
+    mutating func observe(preflight value: Bool) {
+        if preflight != value { preflight = value; verified = nil }
+    }
+
+    mutating func recordCapture(_ allowed: Bool, preflight: Bool) {
+        observe(preflight: preflight)
+        verified = allowed
+    }
+
+    func shortcutMode(_ preference: ShortcutMode, on desktop: DisplayTopology) -> ShortcutMode {
+        available && desktop.isExtended ? preference : .off
+    }
+
+    static func isDenial(_ error: Error) -> Bool {
+        let error = error as NSError
+        return error.domain == SCStreamErrorDomain && error.code == SCStreamError.Code.userDeclined.rawValue
+    }
+
+    var status: String {
+        if let verified { return verified ? "截屏已实测可用" : "macOS 拒绝了截屏" }
+        return available ? "录屏已授权" : "等待录屏授权"
+    }
+}
+
 enum ShotError: LocalizedError {
     case missingScreen, missingWindow, badImage
     var errorDescription: String? {

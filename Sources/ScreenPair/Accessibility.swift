@@ -7,7 +7,7 @@ func displayID(_ screen: NSScreen) -> CGDirectDisplayID {
 }
 
 func screenWithID(_ id: CGDirectDisplayID) -> NSScreen? {
-    NSScreen.screens.first { displayID($0) == id }
+    DisplayTopology.screens.first { displayID($0) == id }
 }
 
 func displayInfo(_ screen: NSScreen) -> Display {
@@ -157,7 +157,7 @@ final class WindowMover {
     @discardableResult func move(_ window: AXUIElement, to screen: NSScreen, rescue: Bool = false,
                                  panels: Bool = false, allowMinimized: Bool = false) -> Bool {
         let target = displayInfo(screen)
-        let displays = NSScreen.screens.map(displayInfo)
+        let displays = DisplayTopology.screens.map(displayInfo)
         guard let frame = MovableFrame(window, panels: panels, allowMinimized: allowMinimized)?.frame else { return false }
         guard let source = Display.containingMost(of: frame, in: displays) else {
             let moved = place(window, from: frame, at: target.centeredFrame(for: frame.size))
@@ -179,7 +179,7 @@ final class WindowMover {
     }
 
     func undo() {
-        let displays = NSScreen.screens.map(displayInfo)
+        let displays = DisplayTopology.screens.map(displayInfo)
         while let last = history.popLast() {
             guard let destination = displays.first(where: { $0.id == last.display.id }) else { continue }
             if place(last.window, at: destination.restoring(last.frame, from: last.display), panels: last.panels) { didPlace?(last.window); return }

@@ -94,7 +94,7 @@ final class LayoutRestore {
 
     private func sample() {
         guard !sleeping, timer != nil else { return }
-        let displays = NSScreen.screens.map(displayInfo)
+        let displays = DisplayTopology.screens.map(displayInfo)
         guard !displays.isEmpty else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if displays != lastDisplays {
@@ -102,7 +102,9 @@ final class LayoutRestore {
             lastDisplays = displays
             _ = memory.observe(displays: displays, windows: [:], settled: false)
         }
-        guard !inFlight, now >= settleUntil, displays.count > 1 || memory.hasPendingMoves else { return }
+        // Keep the frozen extended layout across single-display operation; only an
+        // extended desktop can sample AX windows or apply a saved placement.
+        guard displays.count > 1, !inFlight, now >= settleUntil else { return }
         let apps = NSWorkspace.shared.runningApplications.compactMap { app -> (pid_t, Bool)? in
             guard app.activationPolicy == .regular, let id = app.bundleIdentifier, !excluded(id) else { return nil }
             return (app.processIdentifier, app.isHidden)
@@ -122,7 +124,7 @@ final class LayoutRestore {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.inFlight = false
-                guard epoch == self.generation, displays == NSScreen.screens.map(displayInfo) else { return }
+                guard epoch == self.generation, displays == DisplayTopology.screens.map(displayInfo) else { return }
                 if !destroyed.isEmpty { self.memory.forget { destroyed.contains($0) } }
                 let moves = self.memory.observe(displays: displays, windows: result.placements,
                                                 settled: true, unavailable: result.unavailable)

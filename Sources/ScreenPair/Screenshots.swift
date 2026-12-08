@@ -18,6 +18,7 @@ import AppKit
     private var sequence = 0
     private let directory: URL?
     private let takeImage: @MainActor (Target) async throws -> CGImage
+    var didReadDisplay: (() -> Void)?
     var errorHandler: ((Error, CGDirectDisplayID) -> Void)?
 
     var present: (NSPanel) -> Void = { panel in
@@ -75,6 +76,7 @@ import AppKit
                 let image = try await takeImage(target)
                 guard captures[request.sequence] != nil, let screen = screenWithID(request.display),
                       request.stillMatches(screen) else { return }
+                if sequence == request.sequence { didReadDisplay?() }
                 if clipboard {
                     guard sequence == request.sequence else { return }
                     NSPasteboard.general.clearContents()

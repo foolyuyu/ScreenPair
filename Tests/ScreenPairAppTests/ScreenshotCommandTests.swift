@@ -2,6 +2,7 @@ import AppKit
 import Carbon
 import ImageIO
 import ScreenPairCore
+import ScreenCaptureKit
 import XCTest
 @testable import ScreenPair
 
@@ -52,7 +53,7 @@ import XCTest
 
     private func checkCommands(live: Bool) async throws {
         _ = NSApplication.shared
-        let screens = Array(NSScreen.screens.prefix(2))
+        let screens = Array(DisplayTopology.screens.prefix(2))
         guard !screens.isEmpty else { throw XCTSkip("No WindowServer display") }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -71,6 +72,8 @@ import XCTest
         defer { shots.cancel() }
         var targetScreen = screens[0]
         var presentations = 0
+        var reads = 0
+        shots.didReadDisplay = { reads += 1 }
         shots.present = { panel in
             // Inspect geometry at the first order request, leaving the user's desktop untouched.
             presentations += 1
@@ -120,6 +123,7 @@ import XCTest
             }
         }
         XCTAssertEqual(presentations, 3 * screens.count)
+        XCTAssertEqual(reads, 2 * screens.count)
         let time = GetCurrentEventTime()
         try click(targetScreen, in: history, at: time)
         try send(.area, at: time + 0.0001)
@@ -134,7 +138,7 @@ import XCTest
     }
 
     func testCancelledCaptureCannotSaveOrReportALateFailure() async throws {
-        guard let screen = NSScreen.screens.first else { throw XCTSkip("No WindowServer display") }
+        guard let screen = DisplayTopology.screens.first else { throw XCTSkip("No WindowServer display") }
         var response: CheckedContinuation<CGImage, Error>?
         let shots = Screenshots { _ in try await withCheckedThrowingContinuation { response = $0 } }
         shots.errorHandler = { _, _ in XCTFail("Error from cancelled capture") }
@@ -146,6 +150,46 @@ import XCTest
         pending.resume(throwing: ShotError.missingScreen)
         await Task.yield()
         XCTAssertNil(shots.preview.panel)
+    }
+
+    func testUnavailableCaptureReleasesBothBindingsAndRemembersThePreference() throws {
+        let a = DisplayTopology.Output(id: 1, frame: CGRect(x: 0, y: 0, width: 800, height: 600), scale: 2, available: true, mirrorOf: 0)
+        let b = DisplayTopology.Output(id: 2, frame: CGRect(x: 800, y: 0, width: 800, height: 600), scale: 1, available: true, mirrorOf: 0)
+        let dual = DisplayTopology([a, b])
+        var access = CaptureAccess()
+        let keys = ScreenshotShortcuts()
+        defer { try? keys.select(.off) }
+        access.observe(preflight: false)
+        for mode in [ShortcutMode.standard, .alternate] {
+            XCTAssertEqual(access.shortcutMode(mode, on: dual), .off)
+        }
+        // A direct ScreenCaptureKit read may succeed while preflight still says no.
+        access.recordCapture(true, preflight: false)
+        access.observe(preflight: false)
+        XCTAssertEqual(access.shortcutMode(.standard, on: dual), .standard)
+        XCTAssertEqual(access.shortcutMode(.off, on: dual), .off)
+        XCTAssertEqual(access.shortcutMode(.standard, on: DisplayTopology([])), .off)
+        do { try keys.select(access.shortcutMode(.alternate, on: dual)) }
+        catch { throw XCTSkip("Alternate test chord is already in use") }
+        access.recordCapture(false, preflight: true)
+        access.observe(preflight: true)
+        try keys.select(access.shortcutMode(.alternate, on: dual))
+        XCTAssertEqual(keys.mode, .off)
+        let other = ScreenshotShortcuts()
+        try other.select(.alternate)
+        try other.select(.off)
+        access.observe(preflight: false)
+        access.observe(preflight: true)
+        try keys.select(access.shortcutMode(.alternate, on: dual))
+        XCTAssertEqual(keys.mode, .alternate)
+        access.observe(preflight: false)
+        XCTAssertEqual(access.shortcutMode(.alternate, on: dual), .off)
+    }
+
+    func testOnlyAnActualPermissionDenialDisablesCapture() {
+        XCTAssertTrue(CaptureAccess.isDenial(NSError(domain: SCStreamErrorDomain, code: SCStreamError.Code.userDeclined.rawValue)))
+        XCTAssertFalse(CaptureAccess.isDenial(NSError(domain: NSCocoaErrorDomain, code: SCStreamError.Code.userDeclined.rawValue)))
+        XCTAssertFalse(CaptureAccess.isDenial(ShotError.missingWindow))
     }
 
     func testSecondKeyConflictReleasesFirstKeyAndPermitsRetry() throws {
@@ -167,5 +211,35 @@ import XCTest
         try shortcuts.select(.alternate)
         XCTAssertEqual(shortcuts.mode, .alternate)
         try shortcuts.select(.off)
+    }
+}
+
+extension ScreenshotCommandTests {
+    func testExtendedDesktopSwitchesBothHotkeysWithTheActualWorkspace() throws {
+        func output(_ id: UInt32, x: CGFloat, available: Bool = true, mirrors: UInt32 = 0) -> DisplayTopology.Output {
+            .init(id: id, frame: CGRect(x: x, y: 0, width: 800, height: 600), scale: 1, available: available, mirrorOf: mirrors)
+        }
+        let laptop = output(1, x: 0), external = output(2, x: 800), third = output(3, x: -800)
+        var access = CaptureAccess()
+        access.recordCapture(true, preflight: true)
+        let keys = ScreenshotShortcuts()
+        defer { try? keys.select(.off) }
+        let cases: [([DisplayTopology.Output], Bool)] = [
+            ([laptop], false), ([laptop, external], true), ([laptop], false),
+            ([output(1, x: 0, available: false), external], false), ([external], false),
+            ([laptop, output(2, x: 800, mirrors: 1)], false),
+            ([laptop, output(2, x: 0)], false), ([], false),
+            ([laptop, output(2, x: 0, mirrors: 1), third], true),
+            ([external, laptop], true), ([laptop], false)
+        ]
+        for (outputs, extended) in cases {
+            let desktop = DisplayTopology(outputs)
+            XCTAssertEqual(desktop.isExtended, extended)
+            XCTAssertEqual(access.shortcutMode(.standard, on: desktop), extended ? .standard : .off)
+            XCTAssertEqual(access.shortcutMode(.off, on: desktop), .off)
+            do { try keys.select(access.shortcutMode(.alternate, on: desktop)) }
+            catch { throw XCTSkip("Alternate test chord is already in use") }
+            XCTAssertEqual(keys.mode, extended ? .alternate : .off)
+        }
     }
 }

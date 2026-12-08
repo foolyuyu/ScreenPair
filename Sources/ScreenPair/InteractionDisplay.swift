@@ -38,7 +38,7 @@ final class InteractionDisplay {
 
     func screen(at time: TimeInterval) -> NSScreen? {
         guard time >= desktopSince else { return nil }
-        let screens = NSScreen.screens
+        let screens = DisplayTopology.screens
         return resolve(in: screens, pointer: NSEvent.mouseLocation, at: time)
     }
 
@@ -54,7 +54,7 @@ final class InteractionDisplay {
         guard let event, [.leftMouseDown, .leftMouseUp, .rightMouseUp].contains(event.type),
               ProcessInfo.processInfo.systemUptime - event.timestamp < 0.5,
               let point = event.cgEvent?.location,
-              let screen = NSScreen.screens.first(where: { CGDisplayBounds(displayID($0)).contains(point) }) else { return nil }
+              let screen = DisplayTopology.screens.first(where: { CGDisplayBounds(displayID($0)).contains(point) }) else { return nil }
         memory.remember(displayID(screen), at: event.timestamp)
         return screen
     }
@@ -135,7 +135,7 @@ final class InteractionDisplay {
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             if let previous = pending { route(deferred: deferred) { self.cancelled?(previous.click) } }
             pending = nil
-            guard let screen = NSScreen.screens.first(where: { CGDisplayBounds(displayID($0)).contains(point) }) else { return }
+            guard let screen = DisplayTopology.screens.first(where: { CGDisplayBounds(displayID($0)).contains(point) }) else { return }
             let click = DisplayClick(display: displayID(screen), point: point, timestamp: Double(event.timestamp) / 1e9,
                                      pid: pid_t(truncatingIfNeeded: event.getIntegerValueField(.eventTargetUnixProcessID)),
                                      button: Int(event.getIntegerValueField(.mouseEventButtonNumber)),
