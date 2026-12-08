@@ -104,6 +104,7 @@ final class SelectionView: NSView {
     let panel = SelectionPanel(contentRect: local, styleMask: [.borderless, .nonactivatingPanel],
                                backing: .buffered, defer: true, screen: screen)
     panel.level = .screenSaver
+    panel.animationBehavior = .none
     panel.hidesOnDeactivate = false
     panel.hasShadow = false
     panel.isOpaque = false

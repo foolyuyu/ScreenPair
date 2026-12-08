@@ -78,7 +78,10 @@ import XCTest
             // Inspect geometry at the first order request, leaving the user's desktop untouched.
             presentations += 1
             XCTAssertEqual(panel.screen.map(displayID), displayID(targetScreen))
-            if panel is SelectionPanel { XCTAssertEqual(panel.frame, targetScreen.frame) }
+            if panel is SelectionPanel {
+                XCTAssertEqual(panel.frame, targetScreen.frame)
+                XCTAssertEqual(panel.animationBehavior, .none)
+            }
             else { XCTAssertTrue(targetScreen.visibleFrame.contains(panel.frame)) }
         }
         shots.errorHandler = { error, _ in XCTFail(error.localizedDescription) }
@@ -215,6 +218,69 @@ import XCTest
 }
 
 extension ScreenshotCommandTests {
+    func testStandardChordsConsumeExactlyOnePressAndReleaseOnlyWhenHandled() throws {
+        var keys = StandardScreenshotKeys()
+        var commands: [ScreenshotCommand] = []
+        var available = true
+        let chord: CGEventFlags = [.maskCommand, .maskShift]
+        func consume(_ key: Int, _ type: CGEventType, _ flags: CGEventFlags, repeatKey: Bool = false) throws -> Bool {
+            let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(key), keyDown: type == .keyDown))
+            event.flags = flags
+            event.timestamp = 2_000_000_000
+            event.setIntegerValueField(.keyboardEventAutorepeat, value: repeatKey ? 1 : 0)
+            return keys.consume(type, event) { command, time in
+                XCTAssertEqual(time, 2)
+                guard available else { return false }
+                commands.append(command)
+                return true
+            }
+        }
+        for key in [kVK_ANSI_3, kVK_ANSI_4] {
+            XCTAssertFalse(try consume(key, .keyDown, chord, repeatKey: true))
+            XCTAssertTrue(try consume(key, .keyDown, chord.union(.maskAlphaShift)))
+            XCTAssertTrue(try consume(key, .keyDown, [], repeatKey: true))
+            XCTAssertTrue(try consume(key, .keyUp, []))
+            XCTAssertFalse(try consume(key, .keyUp, chord))
+            for flags in [CGEventFlags(), .maskCommand, chord.union(.maskControl),
+                          chord.union(.maskAlternate), chord.union(.maskSecondaryFn)] {
+                XCTAssertFalse(try consume(key, .keyDown, flags))
+                XCTAssertFalse(try consume(key, .keyUp, flags))
+            }
+        }
+        XCTAssertFalse(try consume(kVK_ANSI_5, .keyDown, chord))
+        available = false
+        XCTAssertFalse(try consume(kVK_ANSI_4, .keyDown, chord))
+        XCTAssertFalse(try consume(kVK_ANSI_4, .keyUp, chord))
+        XCTAssertEqual(commands, [.full, .area])
+    }
+
+    func testStandardModeAddsOneKeyboardFilterAndReleasesItOnSingleDesktop() throws {
+        guard AXIsProcessTrusted() else { throw XCTSkip("Inspecting an active keyboard filter requires Accessibility") }
+        func filterIDs() -> Set<UInt32> {
+            var count: UInt32 = 0
+            XCTAssertEqual(CGGetEventTapList(0, nil, &count), .success)
+            var taps = [CGEventTapInformation](repeating: .init(), count: Int(count) + 8)
+            XCTAssertEqual(CGGetEventTapList(UInt32(taps.count), &taps, &count), .success)
+            let mask = CGEventMask(1 << CGEventType.keyDown.rawValue | 1 << CGEventType.keyUp.rawValue)
+            return Set(taps.prefix(Int(count)).filter { tap in
+                tap.tappingProcess == getpid() && tap.enabled && tap.options == .defaultTap &&
+                tap.tapPoint == .cgSessionEventTap && tap.eventsOfInterest & mask == mask
+            }.map(\.eventTapID))
+        }
+        // No command is bound, so this observer passes through every real keystroke.
+        let before = filterIDs()
+        let keys = ScreenshotShortcuts()
+        defer { try? keys.select(.off) }
+        var access = CaptureAccess()
+        access.recordCapture(true, preflight: true)
+        let a = DisplayTopology.Output(id: 1, frame: CGRect(x: 0, y: 0, width: 800, height: 600), scale: 2, available: true, mirrorOf: 0)
+        let b = DisplayTopology.Output(id: 2, frame: a.frame.offsetBy(dx: 800, dy: 0), scale: 1, available: true, mirrorOf: 0)
+        for outputs in [[a, b], [a], [a, b], [b]] {
+            try keys.select(access.shortcutMode(.standard, on: DisplayTopology(outputs)))
+            XCTAssertEqual(filterIDs().subtracting(before).count, outputs.count == 2 ? 1 : 0)
+        }
+    }
+
     func testExtendedDesktopSwitchesBothHotkeysWithTheActualWorkspace() throws {
         func output(_ id: UInt32, x: CGFloat, available: Bool = true, mirrors: UInt32 = 0) -> DisplayTopology.Output {
             .init(id: id, frame: CGRect(x: x, y: 0, width: 800, height: 600), scale: 1, available: available, mirrorOf: mirrors)

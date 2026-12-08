@@ -18,12 +18,39 @@ enum ScreenshotCommand: UInt32 {
 }
 
 enum ShortcutError: LocalizedError {
-    case unavailable, conflict
+    case unavailable, conflict, accessibility
     var errorDescription: String? {
         switch self {
         case .unavailable: return "系统未能安装快捷键监听。"
-        case .conflict: return "快捷键已被占用。请关闭其他截图工具的同组快捷键，或选择另一组。使用 ⌘⇧3/4 时，可在「系统设置 → 键盘 → 键盘快捷键 → 截屏」关闭对应的两个保存截图动作。"
+        case .conflict: return "备用截图快捷键已被占用。占用解除后 ScreenPair 会自动重试。"
+        case .accessibility: return "双屏时接管 ⌘⇧3 / ⌘⇧4 需要辅助功能权限。可在系统设置中允许 ScreenPair，或选择备用组合。"
         }
+    }
+}
+
+/// Only a handled key-down owns its repeats and release. Ordinary typing,
+/// clipboard shortcuts and a key already held when the tap starts pass through.
+struct StandardScreenshotKeys {
+    private var pressed = Set<Int>()
+
+    mutating func consume(_ type: CGEventType, _ event: CGEvent,
+                          begin: (ScreenshotCommand, TimeInterval) -> Bool) -> Bool {
+        let key = Int(event.getIntegerValueField(.keyboardEventKeycode))
+        let command: ScreenshotCommand
+        switch key {
+        case kVK_ANSI_3: command = .full
+        case kVK_ANSI_4: command = .area
+        default: return false
+        }
+        if type == .keyUp { return pressed.remove(key) != nil }
+        guard type == .keyDown else { return false }
+        if event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return pressed.contains(key) }
+        pressed.remove(key)
+        let modifiers: CGEventFlags = [.maskCommand, .maskShift, .maskAlternate, .maskControl, .maskSecondaryFn]
+        guard event.flags.intersection(modifiers) == [.maskCommand, .maskShift],
+              begin(command, TimeInterval(event.timestamp) / 1e9) else { return false }
+        pressed.insert(key)
+        return true
     }
 }
 
@@ -31,20 +58,42 @@ final class ScreenshotShortcuts {
     private let signature: OSType = 0x53505231
     private var handler: EventHandlerRef?
     private var refs: [EventHotKeyRef] = []
+    private var standardTap: CFMachPort?
+    private var standardKeys = StandardScreenshotKeys()
     private(set) var mode: ShortcutMode = .off
-    private var action: ((ScreenshotCommand, TimeInterval) -> Void)?
+    private var prepare: (ScreenshotCommand, TimeInterval) -> (() -> Void)? = { _, _ in nil }
 
-    func bind(to interaction: InteractionDisplay, perform: @escaping (ScreenshotCommand, CGDirectDisplayID, TimeInterval) -> Void) {
-        action = { [weak interaction] command, time in
-            guard let screen = interaction?.screen(at: time) else { return }
-            perform(command, displayID(screen), time)
+    func bind(to interaction: InteractionDisplay, available: @escaping () -> Bool = { true },
+              perform: @escaping (ScreenshotCommand, CGDirectDisplayID, TimeInterval) -> Void) {
+        prepare = { [weak interaction] command, time in
+            guard available(), let screen = interaction?.screen(at: time) else { return nil }
+            let id = displayID(screen)
+            return { perform(command, id, time) }
         }
     }
 
     func select(_ newMode: ShortcutMode) throws {
-        guard newMode != mode else { return }
+        if newMode == .standard && !AXIsProcessTrusted() {
+            releaseBindings()
+            throw ShortcutError.accessibility
+        }
+        if newMode == mode {
+            if let standardTap, !CGEvent.tapIsEnabled(tap: standardTap) {
+                standardKeys = StandardScreenshotKeys()
+                CGEvent.tapEnable(tap: standardTap, enable: true)
+                if !CGEvent.tapIsEnabled(tap: standardTap) {
+                    releaseBindings()
+                    throw ShortcutError.unavailable
+                }
+            }
+            return
+        }
+        if newMode == .standard {
+            try installStandardTap()
+            return
+        }
         var next: [EventHotKeyRef] = []
-        if newMode != .off {
+        if newMode == .alternate {
             if handler == nil { try installHandler() }
             for (key, id): (Int, UInt32) in [(kVK_ANSI_3, 3), (kVK_ANSI_4, 4)] {
                 var ref: EventHotKeyRef?
@@ -57,9 +106,52 @@ final class ScreenshotShortcuts {
                 next.append(ref)
             }
         }
-        for ref in refs { UnregisterEventHotKey(ref) }
+        releaseBindings()
         refs = next
         mode = newMode
+    }
+
+    private func installStandardTap() throws {
+        // Carbon's exclusive registration can still run alongside Apple's symbolic
+        // screenshot hotkey. Consume the original event before either starts a capture.
+        let mask = CGEventMask(1 << CGEventType.keyDown.rawValue | 1 << CGEventType.keyUp.rawValue)
+        guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                                         eventsOfInterest: mask, callback: { _, type, event, context in
+            let pass = Unmanaged.passUnretained(event)
+            guard let context else { return pass }
+            let owner = Unmanaged<ScreenshotShortcuts>.fromOpaque(context).takeUnretainedValue()
+            guard let tap = owner.standardTap else { return pass }
+            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                owner.standardKeys = StandardScreenshotKeys()
+                CGEvent.tapEnable(tap: tap, enable: true)
+                return pass
+            }
+            let handled = owner.standardKeys.consume(type, event) { command, time in
+                guard let run = owner.prepare(command, time) else { return false }
+                // Resolve the click display now. Order panels and capture pixels outside the tap.
+                CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) { [weak owner] in
+                    if owner?.standardTap === tap { run() }
+                }
+                CFRunLoopWakeUp(CFRunLoopGetMain())
+                return true
+            }
+            return handled ? nil : pass
+        }, userInfo: Unmanaged.passUnretained(self).toOpaque()),
+              let source = CFMachPortCreateRunLoopSource(nil, tap, 0) else { throw ShortcutError.unavailable }
+        releaseBindings()
+        standardTap = tap
+        mode = .standard
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+    }
+
+    private func releaseBindings() {
+        if let standardTap { CFMachPortInvalidate(standardTap) }
+        standardTap = nil
+        standardKeys = StandardScreenshotKeys()
+        for ref in refs { UnregisterEventHotKey(ref) }
+        refs.removeAll()
+        mode = .off
     }
 
     private func installHandler() throws {
@@ -70,16 +162,16 @@ final class ScreenshotShortcuts {
             var key = EventHotKeyID()
             let result = GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                                            nil, MemoryLayout<EventHotKeyID>.size, nil, &key)
-            guard result == noErr, key.signature == instance.signature, instance.mode != .off,
+            guard result == noErr, key.signature == instance.signature, instance.mode == .alternate,
                   let command = ScreenshotCommand(rawValue: key.id) else { return OSStatus(eventNotHandledErr) }
-            instance.action?(command, GetEventTime(event))
+            instance.prepare(command, GetEventTime(event))?()
             return noErr
         }, 1, &type, Unmanaged.passUnretained(self).toOpaque(), &handler)
         if result != noErr { throw ShortcutError.unavailable }
     }
 
     deinit {
-        for ref in refs { UnregisterEventHotKey(ref) }
+        releaseBindings()
         if let handler { RemoveEventHandler(handler) }
     }
 }

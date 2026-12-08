@@ -53,11 +53,13 @@ import ServiceManagement
         menu.autoenablesItems = false
         barItem.menu = menu
         item = barItem
-        shortcuts.bind(to: interaction) { [weak self] command, display, time in
-            guard let self else { return }
+        shortcuts.bind(to: interaction, available: { [weak self] in
+            guard let self, !self.sleeping else { return false }
             self.access.observe(preflight: CGPreflightScreenCaptureAccess())
-            guard self.access.available, !self.sleeping, DisplayTopology.read().isExtended else { self.refresh(); return }
-            self.takeShot(command, on: display, at: time)
+            return self.access.available && DisplayTopology.read().isExtended
+        }) { [weak self] command, display, time in
+            guard DisplayTopology.read().isExtended else { return }
+            self?.takeShot(command, on: display, at: time)
         }
         screenshots.didReadDisplay = { [weak self] in self?.recordAccess(true) }
         screenshots.errorHandler = { [weak self] error, display in self?.captureFailed(error, on: display) }
@@ -124,17 +126,15 @@ import ServiceManagement
         let wanted = desiredMode
         access.observe(preflight: CGPreflightScreenCaptureAccess())
         let mode = access.shortcutMode(wanted, on: desktop)
-        if shortcuts.mode != mode {
-            do { try shortcuts.select(mode); shortcutIssue = nil }
-            catch { shortcutIssue = error.localizedDescription }
-        } else { shortcutIssue = nil }
+        do { try shortcuts.select(mode); shortcutIssue = nil }
+        catch { shortcutIssue = error.localizedDescription }
         let windowStatus: String
         if !desktop.isExtended { windowStatus = "系统默认" }
         else if !trusted { windowStatus = "需要辅助功能权限" }
         else if prefs.bool(forKey: Key.paused) { windowStatus = "已暂停" }
         else { windowStatus = "已启用" }
-        let binding = shortcuts.mode == .off ? "快捷键已释放" : shortcuts.mode.title + " 已注册"
-        let captureStatus = [binding, access.status, shortcutIssue == nil ? nil : "所选快捷键冲突，正在重试"].compactMap { $0 }.joined(separator: " · ")
+        let binding = shortcuts.mode == .off ? "快捷键已释放" : shortcuts.mode.title + " 已启用"
+        let captureStatus = [binding, access.status, shortcutIssue].compactMap { $0 }.joined(separator: " · ")
         let status = "ScreenPair · 窗口跟随" + windowStatus + " · 截图" + captureStatus
         if status != lastStatus {
             lastStatus = status
@@ -189,12 +189,12 @@ import ServiceManagement
         add("截取操作屏", #selector(fullShot), to: menu)
         add("在操作屏框选或选窗口…", #selector(areaShot), to: menu)
         let keys = submenu("截图快捷键", in: menu)
-        let active = shortcuts.mode == .off ? "快捷键已释放 · " + access.status : "当前已注册 " + shortcuts.mode.title
+        let active = shortcuts.mode == .off ? "快捷键已释放 · " + access.status : "当前已启用 " + shortcuts.mode.title
         add(active, nil, to: keys)
         for mode in ShortcutMode.allCases {
             add(mode.title, #selector(setKeys(_:)), to: keys, key: mode.rawValue, checked: desiredMode == mode)
         }
-        if shortcutIssue != nil { add("查看快捷键冲突…", #selector(showShortcutIssue), to: menu) }
+        if shortcutIssue != nil { add("查看快捷键状态…", #selector(showShortcutIssue), to: keys) }
         add(verifyingCapture ? "正在验证截屏权限…" : "验证截屏权限", #selector(checkCapture), to: keys).isEnabled = !verifyingCapture
         if !access.available {
             add("打开录屏权限设置…", #selector(openCaptureSettings), to: menu)
