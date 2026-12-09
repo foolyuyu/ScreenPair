@@ -335,6 +335,34 @@ extension DualDisplayTests {
         XCTAssertTrue(target.contains(try XCTUnwrap(windowFrame(panel))))
         XCTAssertTrue(near(before, try XCTUnwrap(windowFrame(sibling))))
     }
+
+    @MainActor func testCompletedApplicationSwitchRecallsOnlyTheSelectedFixtureWindow() async throws {
+        guard AXIsProcessTrusted() else { throw XCTSkip("The native fixture requires Accessibility") }
+        let fixture = try await startFixture(dockTile: true)
+        defer { fixture.process.terminate() }
+        let app = applicationElement(fixture.process.processIdentifier)
+        let owner = try XCTUnwrap(NSRunningApplication(processIdentifier: fixture.process.processIdentifier))
+        let selected = try XCTUnwrap(namedWindow("ScreenPair test 1", in: app))
+        let other = try XCTUnwrap(namedWindow("ScreenPair test 0", in: app))
+        let before = try XCTUnwrap(windowFrame(selected))
+        let untouched = try XCTUnwrap(windowFrame(other))
+        let destination = fixture.windows[0].display
+        let monitor = WindowFollowing(mover: WindowMover(), excluded: { $0 != owner.bundleIdentifier },
+                                      interaction: InteractionDisplay { self.center(of: destination) },
+                                      selectedWindow: { (owner, selected) })
+        monitor.setMonitoring(true, applications: [owner])
+        defer { monitor.setMonitoring(false) }
+        monitor.switchedApplication(from: getpid(), at: ProcessInfo.processInfo.systemUptime)
+        XCTAssertTrue(near(before, try XCTUnwrap(windowFrame(selected))))
+        monitor.followAppSwitch = true
+        monitor.switchedApplication(from: owner.processIdentifier, at: ProcessInfo.processInfo.systemUptime)
+        XCTAssertTrue(near(before, try XCTUnwrap(windowFrame(selected))))
+        monitor.switchedApplication(from: getpid(), at: ProcessInfo.processInfo.systemUptime)
+        let _: Bool = try await waitFor("the selected window reaches the pointer screen") {
+            windowFrame(selected).map { CGDisplayBounds(destination).contains($0) } == true ? true : nil
+        }
+        XCTAssertTrue(near(untouched, try XCTUnwrap(windowFrame(other))))
+    }
 }
 
 extension DualDisplayTests {

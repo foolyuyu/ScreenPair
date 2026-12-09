@@ -1,8 +1,29 @@
 import AppKit
+import Carbon
 import XCTest
 @testable import ScreenPair
 
 final class PointerDisplayTests: XCTestCase {
+    func testOnlyACommittedApplicationSwitchCanRecallAnExistingWindow() throws {
+        var gesture = ApplicationSwitchGesture()
+        func input(_ type: CGEventType, _ key: Int, _ flags: CGEventFlags, origin: pid_t = 11) throws -> pid_t? {
+            let event = try XCTUnwrap(CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(key), keyDown: true))
+            event.flags = flags
+            return gesture.receive(type, event: event) { origin }
+        }
+        XCTAssertNil(try input(.keyDown, kVK_Tab, []))
+        XCTAssertNil(try input(.keyDown, kVK_Tab, [.maskControl, .maskCommand]))
+        XCTAssertNil(try input(.flagsChanged, kVK_Command, []))
+        XCTAssertNil(try input(.keyDown, kVK_Tab, .maskCommand))
+        XCTAssertNil(try input(.keyDown, kVK_Tab, [.maskShift, .maskCommand], origin: 12))
+        XCTAssertNil(try input(.flagsChanged, kVK_Shift, .maskCommand))
+        XCTAssertEqual(try input(.flagsChanged, kVK_Command, []), 11)
+        XCTAssertNil(try input(.flagsChanged, kVK_Command, []))
+        XCTAssertNil(try input(.keyDown, kVK_Tab, .maskCommand))
+        XCTAssertNil(try input(.keyDown, kVK_Escape, .maskCommand))
+        XCTAssertNil(try input(.flagsChanged, kVK_Command, []))
+    }
+
     func testPointerSelectsOneAwakeDesktopUsingQuartzCoordinates() {
         func output(_ id: UInt32, _ frame: CGRect, available: Bool = true, mirrors: UInt32 = 0) -> DisplayTopology.Output {
             .init(id: id, frame: frame, scale: 2, available: available, mirrorOf: mirrors)

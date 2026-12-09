@@ -32,6 +32,7 @@ import ServiceManagement
         static let paused = "windowRulesPaused"
         static let dock = "followDock"
         static let within = "followAppWindows"
+        static let appSwitch = "followApplicationSwitcher"
         static let finder = "followFinderDocuments"
         static let restore = "restoreLayouts"
         static let banners = "followNotificationBanners"
@@ -48,7 +49,7 @@ import ServiceManagement
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Bound AX queries even for elements returned by hit testing in an unresponsive app.
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.18)
-        prefs.register(defaults: [Key.dock: true, Key.within: true, Key.finder: true, Key.restore: true, Key.banners: true])
+        prefs.register(defaults: [Key.dock: true, Key.within: true, Key.finder: true, Key.restore: true, Key.banners: true, Key.appSwitch: true])
         let barItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         barItem.button?.image = NSImage(systemSymbolName: "display.2", accessibilityDescription: "ScreenPair 双屏设置")
         barItem.button?.toolTip = "ScreenPair · 双屏设置"
@@ -73,6 +74,8 @@ import ServiceManagement
         interaction.completed = { [weak self] click in self?.following.finishClick(at: click.timestamp) }
         interaction.cancelled = { [weak self] click in self?.following.cancelPress(click) }
         interaction.interrupted = { [weak self] in self?.following.cancel() }
+        interaction.frontmostPID = { [weak self] in self?.lastRegularApp?.processIdentifier }
+        interaction.switchedApplication = { [weak self] origin, time in self?.following.switchedApplication(from: origin, at: time) }
         screenshots.preview.willOpen = { [weak self] url, reveal, display in
             if let target = OpenTarget.forURL(url, reveal: reveal) { self?.following.opening(target, on: display) }
         }
@@ -116,17 +119,18 @@ import ServiceManagement
             else { screenshots.cancel() }
             layout.topologyChanged()
         }
+        let windowsOn = trusted && !sleeping && !prefs.bool(forKey: Key.paused)
+        following.followAppSwitch = prefs.bool(forKey: Key.appSwitch)
         if desktop.isExtended {
             if let lastTrust, lastTrust != trusted { interaction.stop() }
-            interaction.start()
+            interaction.start(watchingSwitcher: windowsOn && following.followAppSwitch)
         }
         lastTrust = trusted
-        let windowsOn = trusted && !sleeping && !prefs.bool(forKey: Key.paused)
         banners.update(enabled: trusted && !sleeping && prefs.bool(forKey: Key.banners), topology: desktop)
         following.dock = prefs.bool(forKey: Key.dock)
         following.withinApps = prefs.bool(forKey: Key.within)
         following.fromFinder = prefs.bool(forKey: Key.finder)
-        following.setMonitoring(windowsOn && desktop.isExtended && (following.dock || following.withinApps || following.fromFinder))
+        following.setMonitoring(windowsOn && desktop.isExtended && (following.dock || following.withinApps || following.fromFinder || following.followAppSwitch))
         if !sleeping { layout.enable(windowsOn && prefs.bool(forKey: Key.restore)) }
         let wanted = desiredMode
         access.observe(preflight: CGPreflightScreenCaptureAccess())
@@ -168,6 +172,7 @@ import ServiceManagement
         add("暂停窗口跟随和布局恢复", #selector(toggleRule(_:)), to: menu, key: Key.paused, checked: prefs.bool(forKey: Key.paused))
         let rules = submenu("窗口规则", in: menu)
         for (key, title) in [(Key.dock, "程序坞打开或还原窗口时跟随指针"), (Key.within, "新窗口和对话框出现在指针所在屏"),
+                             (Key.appSwitch, "⌘Tab 切换时将选中的窗口移到指针屏"),
                              (Key.finder, "访达双击文件时跟随到打开它的应用"), (Key.restore, "接回显示器时恢复两块屏的布局")] {
             add(title, #selector(toggleRule(_:)), to: rules, key: key, checked: prefs.bool(forKey: key))
         }

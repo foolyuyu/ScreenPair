@@ -1,5 +1,30 @@
 import AppKit
+import Carbon
 import ScreenPairCore
+
+/// Only a completed system application switch may recall an already-open window.
+/// Inspect virtual key codes and modifier flags; the switcher never needs typed text.
+struct ApplicationSwitchGesture {
+    private var origin: pid_t?
+
+    mutating func receive(_ type: CGEventType, event: CGEvent, frontmost: () -> pid_t?) -> pid_t? {
+        let command = event.flags.contains(.maskCommand)
+        if type == .flagsChanged {
+            guard !command else { return nil }
+            defer { origin = nil }
+            return origin
+        }
+        guard type == .keyDown else { return nil }
+        guard command else { origin = nil; return nil }
+        let key = event.getIntegerValueField(.keyboardEventKeycode)
+        if key == kVK_Escape { origin = nil }
+        if key == kVK_Tab, event.flags.intersection([.maskControl, .maskAlternate, .maskSecondaryFn]).isEmpty,
+           origin == nil, event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+            origin = frontmost()
+        }
+        return nil
+    }
+}
 
 /// Click coordinates identify the control that was used. A new result chooses its own display.
 /// CGEvent coordinates use the same global, upper-left origin as CGDisplayBounds and Accessibility.
@@ -19,6 +44,8 @@ final class InteractionDisplay {
     var completed: ((DisplayClick) -> Void)?
     var cancelled: ((DisplayClick) -> Void)?
     var interrupted: (() -> Void)?
+    var frontmostPID: () -> pid_t? = { nil }
+    var switchedApplication: ((pid_t, TimeInterval) -> Void)?
     private final class Press {
         let click: DisplayClick
         var gesture: ClickGesture
@@ -29,6 +56,8 @@ final class InteractionDisplay {
     private var epoch = 0
     private var desktopSince: TimeInterval = 0
     private let pointer: () -> CGPoint?
+    private var watchesSwitcher = false
+    private var switchGesture = ApplicationSwitchGesture()
     private var global: Any?
     private var local: Any?
     private var tap: CFMachPort?
@@ -52,12 +81,14 @@ final class InteractionDisplay {
         desktopSince = ProcessInfo.processInfo.systemUptime
     }
 
-    func start() {
+    func start(watchingSwitcher: Bool = false) {
+        if watchesSwitcher != watchingSwitcher { stop(); watchesSwitcher = watchingSwitcher }
         guard tap == nil && global == nil && local == nil else { return }
-        let types: [CGEventType] = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp,
+        var types: [CGEventType] = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp,
                                     .otherMouseUp, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        if watchesSwitcher { types += [.keyDown, .flagsChanged] }
         let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
-        // A passive mouse-only tap also sees tracking loops in the Dock and system menu bar.
+        // A passive tap also sees tracking loops in the Dock and system menu bar.
         // Use normal AppKit monitors if the OS does not allow the tap.
         if CGPreflightListenEventAccess() || AXIsProcessTrusted() {
             tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
@@ -79,8 +110,9 @@ final class InteractionDisplay {
             CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
             CGEvent.tapEnable(tap: tap, enable: true)
         } else {
-            let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp,
+            var mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp,
                                                 .otherMouseUp, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+            if watchesSwitcher { mask.formUnion([.keyDown, .flagsChanged]) }
             global = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] in self?.receive($0) }
             local = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] in self?.receive($0); return $0 }
         }
@@ -98,6 +130,7 @@ final class InteractionDisplay {
     private func interrupt() {
         epoch &+= 1
         pending = nil
+        switchGesture = ApplicationSwitchGesture()
         interrupted?()
     }
 
@@ -117,9 +150,15 @@ final class InteractionDisplay {
     }
 
     func receive(_ type: CGEventType, event: CGEvent, deferred: Bool = false) {
-        let point = event.location
         switch type {
+        case .keyDown, .flagsChanged:
+            if watchesSwitcher, let origin = switchGesture.receive(type, event: event, frontmost: frontmostPID) {
+                let time = Double(event.timestamp) / 1e9
+                route(deferred: deferred) { [weak self] in self?.switchedApplication?(origin, time) }
+            }
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            let point = event.location
+            switchGesture = ApplicationSwitchGesture()
             if let previous = pending { route(deferred: deferred) { self.cancelled?(previous.click) } }
             pending = nil
             guard let screen = DisplayTopology.screens.first(where: { CGDisplayBounds(displayID($0)).contains(point) }) else { return }
@@ -132,6 +171,7 @@ final class InteractionDisplay {
             inputBegan?(click)
             route(deferred: deferred) { press.menu = self.began?(click) ?? false }
         case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            let point = event.location
             guard let press = pending, !press.gesture.dragged,
                   press.click.button == Int(event.getIntegerValueField(.mouseEventButtonNumber)) else { return }
             press.gesture.track(point)
@@ -141,7 +181,7 @@ final class InteractionDisplay {
         case .leftMouseUp, .rightMouseUp, .otherMouseUp:
             guard let p = pending, p.click.button == Int(event.getIntegerValueField(.mouseEventButtonNumber)) else { return }
             pending = nil
-            let qualifies = p.gesture.qualifies(at: point, modified: false)
+            let qualifies = p.gesture.qualifies(at: event.location, modified: false)
             route(deferred: deferred) {
                 guard qualifies || p.menu else { self.cancelled?(p.click); return }
                 self.completed?(p.click)

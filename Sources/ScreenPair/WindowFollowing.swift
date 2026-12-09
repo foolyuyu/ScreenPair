@@ -12,10 +12,12 @@ final class WindowFollowing {
     private let mover: WindowMover
     private let excluded: (String) -> Bool
     private let interaction: InteractionDisplay
+    private let selectedWindow: () -> (app: NSRunningApplication, window: AXUIElement?)?
     private let events = WindowEvents()
     var dock = true
     var withinApps = true
     var fromFinder = true
+    var followAppSwitch = false
     var pendingLayout: (AXUIElement) -> Bool = { _ in false }
     private var enabled = false
     private var recent: [(result: Result, time: TimeInterval, display: CGDirectDisplayID)] = []
@@ -24,12 +26,18 @@ final class WindowFollowing {
     private var activation: (pid: pid_t, time: TimeInterval)?
     private var launches: [pid_t: TimeInterval] = [:]
     private var menuSource: Source?
+    private var pendingSwitch: (origin: pid_t, started: TimeInterval, selection: pid_t?)?
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
-    init(mover: WindowMover, excluded: @escaping (String) -> Bool, interaction: InteractionDisplay = InteractionDisplay()) {
+    init(mover: WindowMover, excluded: @escaping (String) -> Bool, interaction: InteractionDisplay = InteractionDisplay(),
+         selectedWindow: @escaping () -> (NSRunningApplication, AXUIElement?)? = {
+             guard let app = NSWorkspace.shared.frontmostApplication, app.activationPolicy == .regular else { return nil }
+             return (app, elementAttribute(applicationElement(app.processIdentifier), kAXFocusedWindowAttribute))
+         }) {
         self.mover = mover
         self.excluded = excluded
         self.interaction = interaction
+        self.selectedWindow = selectedWindow
         events.received = { [weak self] pid, element, notification in self?.received(pid, element, notification) }
     }
 
@@ -82,6 +90,7 @@ final class WindowFollowing {
 
     func activated(_ app: NSRunningApplication) {
         watch(app)
+        resolveApplicationSwitch()
         guard enabled, let bundle = app.bundleIdentifier, app.activationPolicy == .regular, !excluded(bundle) else { return }
         activation = (app.processIdentifier, now)
         guard let action = actions.current, now - (action.released ?? action.started) <= 2 else { return }
@@ -91,6 +100,7 @@ final class WindowFollowing {
     }
 
     func cancel() {
+        pendingSwitch = nil
         retry?.cancel()
         retry = nil
         actions.cancel()
@@ -101,8 +111,37 @@ final class WindowFollowing {
     }
 
     func newInput(at time: TimeInterval) {
+        if let pendingSwitch, time >= pendingSwitch.started { self.pendingSwitch = nil }
         actions.newInput(at: time)
         prune()
+    }
+
+    func switchedApplication(from origin: pid_t, at time: TimeInterval) {
+        guard enabled, followAppSwitch, now - time < 1 else { return }
+        newInput(at: time)
+        pendingSwitch = (origin, time, nil)
+        resolveApplicationSwitch()
+        // Workspace activation and the destination's focused AX window can arrive in either order.
+        for delay in [0.06, 0.2, 0.55, 1.05] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                if self?.pendingSwitch?.started == time { self?.resolveApplicationSwitch() }
+            }
+        }
+    }
+
+    private func resolveApplicationSwitch() {
+        guard let pending = pendingSwitch else { return }
+        guard enabled, followAppSwitch, now - pending.started < 1 else { pendingSwitch = nil; return }
+        guard let (app, window) = selectedWindow(), app.activationPolicy == .regular, !app.isTerminated,
+              app.processIdentifier != pending.origin else { return }
+        let pid = app.processIdentifier
+        guard let bundle = app.bundleIdentifier, !excluded(bundle),
+              pending.selection == nil || pending.selection == pid else { pendingSwitch = nil; return }
+        pendingSwitch?.selection = pid
+        guard let screen = interaction.screen, let window, processID(of: window) == pid,
+              mover.move(window, to: screen, panels: true) else { return }
+        presented[window] = (pid, now)
+        pendingSwitch = nil
     }
 
     func cancelPress(_ click: DisplayClick) {
