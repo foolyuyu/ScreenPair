@@ -77,6 +77,74 @@ final class DualDisplayTests: XCTestCase {
         XCTAssertTrue(OpenTarget(bundle: "fixture", document: file, existing: [], baselineKnown: true).accepts(window))
     }
 
+    @MainActor func testDockRecallSurvivesALateReopenAndCanUndoDuringVerification() async throws {
+        guard AXIsProcessTrusted() else { throw XCTSkip("Accessibility permission required") }
+        let fixture = try await startFixture()
+        defer { fixture.process.terminate() }
+        let app = applicationElement(fixture.process.processIdentifier)
+        let window = try XCTUnwrap(namedWindow("ScreenPair test 0", in: app))
+        let peer = try XCTUnwrap(namedWindow("ScreenPair test 1", in: app))
+        let before = try XCTUnwrap(windowFrame(window))
+        let peerBefore = try XCTUnwrap(windowFrame(peer))
+        let target = try XCTUnwrap(screenWithID(fixture.windows[1].display))
+        let mover = WindowMover()
+        XCTAssertTrue(mover.recall(window, to: target))
+        let _: Bool = try await waitFor("first placement") {
+            windowFrame(window).map { CGDisplayBounds(displayID(target)).contains($0) } == true ? true : nil
+        }
+        try await Task.sleep(nanoseconds: 350_000_000)
+        XCTAssertTrue(place(window, at: before))
+        let _: Bool = try await waitFor("late reopen corrected") {
+            windowFrame(window).map { CGDisplayBounds(displayID(target)).contains($0) } == true ? true : nil
+        }
+        mover.interruptRecalls()
+        XCTAssertTrue(mover.canUndo)
+        mover.undo()
+        let _: Bool = try await waitFor("original window frame") {
+            windowFrame(window).map { near($0, before) } == true ? true : nil
+        }
+        XCTAssertTrue(near(try XCTUnwrap(windowFrame(peer)), peerBefore))
+        XCTAssertFalse(mover.canUndo)
+    }
+
+    @MainActor func testExplicitDockRecallKeepsNativeFullScreenAcrossDisplaysAndUndo() async throws {
+        _ = NSApplication.shared
+        guard ProcessInfo.processInfo.environment["SCREENPAIR_TEST_FULLSCREEN"] == "1",
+              AXIsProcessTrusted(), NSScreen.screensHaveSeparateSpaces else {
+            throw XCTSkip("Opt in to switching the native fixture's full-screen Space")
+        }
+        let previous = NSWorkspace.shared.frontmostApplication
+        let fixture = try await startFixture(dockTile: true)
+        defer {
+            fixture.process.terminate()
+            if let previous, !previous.isTerminated { _ = previous.activate() }
+        }
+        let app = applicationElement(fixture.process.processIdentifier)
+        let window = try XCTUnwrap(namedWindow("ScreenPair test 0", in: app))
+        let source = try XCTUnwrap(screenWithID(fixture.windows[0].display))
+        let target = try XCTUnwrap(screenWithID(fixture.windows[1].display))
+        _ = NSRunningApplication(processIdentifier: fixture.process.processIdentifier)?.activate()
+        XCTAssertEqual(AXUIElementSetAttributeValue(window, "AXFullScreen" as CFString, kCFBooleanTrue), .success)
+        func full(on screen: NSScreen) -> Bool {
+            guard attribute(window, "AXFullScreen") as? Bool == true, let frame = windowFrame(window) else { return false }
+            let bounds = CGDisplayBounds(displayID(screen))
+            // Native full-screen windows may stop below a laptop camera housing.
+            return bounds.contains(CGPoint(x: frame.midX, y: frame.midY)) && abs(frame.width - bounds.width) <= 2 &&
+                frame.height >= bounds.height - screen.safeAreaInsets.top - 2
+        }
+        let _: Bool = try await waitFor("native full screen on source") { full(on: source) ? true : nil }
+        try await Task.sleep(nanoseconds: 700_000_000)
+        let mover = WindowMover()
+        XCTAssertFalse(mover.move(window, to: target))
+        XCTAssertTrue(mover.recall(window, to: source))
+        XCTAssertTrue(full(on: source))
+        XCTAssertFalse(mover.canUndo)
+        XCTAssertTrue(mover.recall(window, to: target))
+        let _: Bool = try await waitFor("full screen on destination") { full(on: target) && mover.canUndo ? true : nil }
+        mover.undo()
+        let _: Bool = try await waitFor("full screen on original display") { full(on: source) ? true : nil }
+    }
+
     @MainActor func testWindowCaptureOnEachPhysicalDisplay() async throws {
         guard ProcessInfo.processInfo.environment["SCREENPAIR_FIXTURE"] != nil, CGPreflightScreenCaptureAccess() else {
             throw XCTSkip("Opt-in test requires screen recording permission")

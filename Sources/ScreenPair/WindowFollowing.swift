@@ -100,6 +100,7 @@ final class WindowFollowing {
     }
 
     func cancel() {
+        mover.interruptRecalls()
         pendingSwitch = nil
         retry?.cancel()
         retry = nil
@@ -111,6 +112,7 @@ final class WindowFollowing {
     }
 
     func newInput(at time: TimeInterval) {
+        mover.interruptRecalls()
         if let pendingSwitch, time >= pendingSwitch.started { self.pendingSwitch = nil }
         actions.newInput(at: time)
         prune()
@@ -250,17 +252,15 @@ final class WindowFollowing {
     }
 
     private func prepareHiddenWindow(for action: Action) {
-        // A hidden app with one window has an unambiguous destination before activation.
-        // Do not unhide the process or change a window's minimized state to make it writable.
-        guard action === actions.current, let screen = interaction.screen else { return }
+        // Only an exact tile or a single hidden/minimized window is unambiguous before activation.
+        guard action === actions.current else { return }
         let window: AXUIElement
         switch action.route {
         case .application(let bundle):
-            guard !excluded(bundle) else { return }
-            let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
-            guard apps.count == 1, let app = apps.first, app.isHidden,
-                  let windows = windowSet(applicationElement(app.processIdentifier)), windows.count == 1,
-                  let only = windows.first else { return }
+            guard !excluded(bundle), let app = DockApplication(bundle: bundle), !app.isFrontmost,
+                  let only = app.selectedWindow(onlyIfUnique: true),
+                  app.root.isHidden || attribute(only, kAXMinimizedAttribute) as? Bool == true,
+                  attribute(only, "AXFullScreen") as? Bool != true else { return }
             window = only
         case .restore(_, let exact):
             guard let exact, let pid = processID(of: exact), let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier,
@@ -268,9 +268,7 @@ final class WindowFollowing {
             window = exact
         default: return
         }
-        // A toolkit can acknowledge a write but keep its old restore frame until it shows.
-        // Leave the action armed so the presentation notification checks the actual position.
-        _ = mover.move(window, to: screen, panels: true, allowMinimized: true)
+        _ = recall(window, for: action)
     }
 
     private func prune() {
@@ -367,8 +365,29 @@ final class WindowFollowing {
         finishClick(at: time)
     }
 
+    private func recallApplication(_ bundle: String, for action: Action) -> Bool {
+        guard action === actions.current, action.released != nil, !excluded(bundle) else { return false }
+        if !action.delivered.isEmpty { return true }
+        guard let app = DockApplication(bundle: bundle), app.isFrontmost, let window = app.selectedWindow() else { return false }
+        return recall(window, for: action)
+    }
+
+    private func recall(_ window: AXUIElement, for action: Action) -> Bool {
+        if action.delivered.contains(window) { return true }
+        guard action.released != nil, let pid = processID(of: window), let screen = screenWithID(action.sourceDisplay),
+              mover.recall(window, to: screen) else { return false }
+        action.delivered.insert(window)
+        presented[window] = (pid, now)
+        return true
+    }
+
     private func poll(_ action: Action) {
-        guard let released = action.released, now - released < 8, let display = interaction.screen.map(displayID) else { return }
+        guard let released = action.released, now - released < 8 else { return }
+        if case let .application(bundle) = action.route {
+            _ = recallApplication(bundle, for: action)
+            return
+        }
+        guard let display = interaction.screen.map(displayID) else { return }
         if !action.superseded, case let .action(source) = action.route, let before = source.existing,
            let windows = windowSet(applicationElement(source.pid)) {
             for window in windows.subtracting(before) where !action.delivered.contains(window) {
@@ -401,6 +420,15 @@ final class WindowFollowing {
             elementAttribute(applicationElement(result.pid), kAXFocusedWindowAttribute) == result.element
         let action = actions.recipient(for: result, bundle: bundle, front: front, focused: focused, at: observed)
         if let expected, expected !== action { return false }
+        if let action {
+            switch action.route {
+            case .application(let bundle):
+                return recallApplication(bundle, for: action)
+            case .restore:
+                return recall(result.element, for: action)
+            default: break
+            }
+        }
         if action == nil {
             guard withinApps, owner.activationPolicy == .regular, !owner.isHidden, result.kind != .focus,
                   result.kind != .restored || dock else { return false }

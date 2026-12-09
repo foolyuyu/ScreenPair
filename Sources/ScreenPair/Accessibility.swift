@@ -138,12 +138,12 @@ private struct MovableFrame {
     }
 }
 
-func movable(_ window: AXUIElement, panels: Bool = false) -> Bool {
-    MovableFrame(window, panels: panels) != nil
+func movable(_ window: AXUIElement, panels: Bool = false, allowMinimized: Bool = false) -> Bool {
+    MovableFrame(window, panels: panels, allowMinimized: allowMinimized) != nil
 }
 
-@discardableResult func place(_ window: AXUIElement, at frame: CGRect, panels: Bool = false) -> Bool {
-    guard let current = MovableFrame(window, panels: panels) else { return false }
+@discardableResult func place(_ window: AXUIElement, at frame: CGRect, panels: Bool = false, allowMinimized: Bool = false) -> Bool {
+    guard let current = MovableFrame(window, panels: panels, allowMinimized: allowMinimized) else { return false }
     return place(window, from: current.frame, at: frame)
 }
 
@@ -166,8 +166,9 @@ private func place(_ window: AXUIElement, from current: CGRect, at frame: CGRect
 }
 
 final class WindowMover {
-    private struct Move { let window: AXUIElement; let frame: CGRect; let display: Display; let panels: Bool }
+    private struct Move { let window: AXUIElement; let frame: CGRect; let display: Display; let panels: Bool; let dock: Bool }
     private var history: [Move] = []
+    private let transfers = DockWindowTransfer()
     var didPlace: ((AXUIElement) -> Void)?
     var canUndo: Bool { !history.isEmpty }
 
@@ -190,16 +191,37 @@ final class WindowMover {
         }
         guard place(window, from: frame, at: target.fit(frame, from: source)) else { return false }
         didPlace?(window)
-        history.append(Move(window: window, frame: frame, display: source, panels: panels))
-        if history.count > 12 { history.removeFirst() }
+        remember(Move(window: window, frame: frame, display: source, panels: panels, dock: false))
         return true
     }
 
+    private func remember(_ move: Move) {
+        history.append(move)
+        if history.count > 12 { history.removeFirst() }
+    }
+
+    func interruptRecalls() { transfers.interrupt() }
+
+    func recall(_ window: AXUIElement, to screen: NSScreen, frame: CGRect? = nil, recording: Bool = true) -> Bool {
+        let accepted = transfers.start(window, on: screen, frame: frame) { [weak self] original in
+            if recording, let original {
+                self?.remember(Move(window: window, frame: original.frame, display: original.display, panels: true, dock: true))
+            }
+        }
+        if accepted { didPlace?(window) }
+        return accepted
+    }
+
     func undo() {
+        transfers.interrupt()
         let displays = DisplayTopology.screens.map(displayInfo)
         while let last = history.popLast() {
             guard let destination = displays.first(where: { $0.id == last.display.id }) else { continue }
-            if place(last.window, at: destination.restoring(last.frame, from: last.display), panels: last.panels) { didPlace?(last.window); return }
+            let frame = destination.restoring(last.frame, from: last.display)
+            if last.dock {
+                if let screen = DisplayTopology.screens.first(where: { displayInfo($0).id == destination.id }),
+                   recall(last.window, to: screen, frame: frame, recording: false) { return }
+            } else if place(last.window, at: frame, panels: last.panels) { didPlace?(last.window); return }
         }
     }
 }

@@ -160,10 +160,10 @@ final class WindowActions {
             if source.pid == result.pid { return .owner }
             return age <= 2 ? .activation : .none
         case .application(let id):
-            guard latest || result.kind == .created, action.released != nil, bundle == id,
+            guard latest, action.released != nil, bundle == id,
                   action.delivered.isEmpty || action.delivered.contains(result.element),
                   focused || result.kind == .restored || result.kind == .created else { return .none }
-            return latest ? .destination : .owner
+            return .destination
         case .restore(let minimized, let exact):
             if let exact, exact != result.element { return .none }
             let known = exact != nil || minimized.contains(result.element)

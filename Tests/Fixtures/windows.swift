@@ -43,6 +43,7 @@ for (index, screen) in destinations.enumerated() {
     let rect = CGRect(x: frame.midX - 100 + CGFloat(index * 25), y: frame.midY - 70, width: 200, height: 140)
     let window = NSWindow(contentRect: rect, styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
     window.title = "ScreenPair test \(index)"
+    window.collectionBehavior.insert(.fullScreenPrimary)
     window.backgroundColor = colors[index % colors.count]
     if index == 0 {
         let button = NSButton(title: "Show test panel", target: actions, action: #selector(FixtureActions.panel))
