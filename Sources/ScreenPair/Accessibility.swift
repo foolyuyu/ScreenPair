@@ -134,16 +134,20 @@ func movable(_ window: AXUIElement, panels: Bool = false) -> Bool {
     return place(window, from: current.frame, at: frame)
 }
 
+@discardableResult func setPosition(_ window: AXUIElement, to origin: CGPoint) -> Bool {
+    var point = origin
+    guard let position = AXValueCreate(.cgPoint, &point) else { return false }
+    return AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position) == .success
+}
+
 private func place(_ window: AXUIElement, from current: CGRect, at frame: CGRect) -> Bool {
     if near(current, frame) { return true }
-    var point = frame.origin
     var size = frame.size
-    guard let position = AXValueCreate(.cgPoint, &point),
-          AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position) == .success else { return false }
+    guard setPosition(window, to: frame.origin) else { return false }
     if current.size != size, let dimensions = AXValueCreate(.cgSize, &size) {
         AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, dimensions)
         // A constrained resize can also adjust the origin on a smaller display.
-        AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position)
+        setPosition(window, to: frame.origin)
     }
     return true
 }

@@ -9,6 +9,9 @@ import ServiceManagement
     private lazy var following = WindowFollowing(mover: finder, excluded: isExcluded)
     private lazy var layout = LayoutRestore(excluded: isExcluded)
     private let interaction = InteractionDisplay()
+    private lazy var banners = NotificationBanners { [weak self] time in
+        self?.interaction.screen(at: time).map(displayID)
+    }
     private let screenshots = Screenshots()
     private let shortcuts = ScreenshotShortcuts()
     private let menu = NSMenu()
@@ -32,6 +35,7 @@ import ServiceManagement
         static let within = "followAppWindows"
         static let finder = "followFinderDocuments"
         static let restore = "restoreLayouts"
+        static let banners = "followNotificationBanners"
         static let exclusions = "excludedApplications"
         static let hotkeys = "screenshotShortcuts"
     }
@@ -45,7 +49,7 @@ import ServiceManagement
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Bound AX queries even for elements returned by hit testing in an unresponsive app.
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.18)
-        prefs.register(defaults: [Key.dock: true, Key.within: true, Key.finder: true, Key.restore: true])
+        prefs.register(defaults: [Key.dock: true, Key.within: true, Key.finder: true, Key.restore: true, Key.banners: true])
         let barItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         barItem.button?.image = NSImage(systemSymbolName: "display.2", accessibilityDescription: "ScreenPair 双屏设置")
         barItem.button?.toolTip = "ScreenPair · 双屏设置"
@@ -81,6 +85,8 @@ import ServiceManagement
         workspace.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
         workspace.addObserver(self, selector: #selector(screensChanged), name: NSWorkspace.screensDidWakeNotification, object: nil)
         workspace.addObserver(self, selector: #selector(screensChanged), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(screensChanged), name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(screensChanged), name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
                                                name: NSApplication.didChangeScreenParametersNotification, object: nil)
         if let front = NSWorkspace.shared.frontmostApplication, front.activationPolicy == .regular { lastRegularApp = front }
@@ -118,6 +124,7 @@ import ServiceManagement
         }
         lastTrust = trusted
         let windowsOn = trusted && !sleeping && !prefs.bool(forKey: Key.paused)
+        banners.update(enabled: trusted && !sleeping && prefs.bool(forKey: Key.banners), topology: desktop)
         following.dock = prefs.bool(forKey: Key.dock)
         following.withinApps = prefs.bool(forKey: Key.within)
         following.fromFinder = prefs.bool(forKey: Key.finder)
@@ -135,7 +142,12 @@ import ServiceManagement
         else { windowStatus = "已启用" }
         let binding = shortcuts.mode == .off ? "快捷键已释放" : shortcuts.mode.title + " 已启用"
         let captureStatus = [binding, access.status, shortcutIssue].compactMap { $0 }.joined(separator: " · ")
-        let status = "ScreenPair · 窗口跟随" + windowStatus + " · 截图" + captureStatus
+        let bannerStatus: String
+        if !desktop.isExtended { bannerStatus = "系统默认" }
+        else if !prefs.bool(forKey: Key.banners) { bannerStatus = "已关闭" }
+        else if !trusted { bannerStatus = "需要辅助功能权限" }
+        else { bannerStatus = banners.isMonitoring ? "已启用" : "等待可用桌面" }
+        let status = "ScreenPair · 窗口跟随" + windowStatus + " · 通知" + bannerStatus + " · 截图" + captureStatus
         if status != lastStatus {
             lastStatus = status
             item?.button?.toolTip = status
@@ -153,6 +165,7 @@ import ServiceManagement
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        banners.stop()
         interaction.stop()
         following.setMonitoring(false)
     }
@@ -162,7 +175,7 @@ import ServiceManagement
         let destination = interaction.screen?.localizedName ?? "等待显示器"
         add(desktop.isExtended ? "扩展桌面 · 操作屏 \(destination)" : "单屏或镜像 · 使用系统默认操作", nil, to: menu)
         if !AXIsProcessTrusted() { add("允许移动窗口…", #selector(requestAccessibility), to: menu) }
-        add("暂停自动移动和布局恢复", #selector(toggleRule(_:)), to: menu, key: Key.paused, checked: prefs.bool(forKey: Key.paused))
+        add("暂停窗口跟随和布局恢复", #selector(toggleRule(_:)), to: menu, key: Key.paused, checked: prefs.bool(forKey: Key.paused))
         let rules = submenu("窗口规则", in: menu)
         for (key, title) in [(Key.dock, "程序坞打开或还原窗口时跟随点击"), (Key.within, "应用操作打开的窗口和对话框跟随点击"),
                              (Key.finder, "访达双击文件时跟随到打开它的应用"), (Key.restore, "接回显示器时恢复两块屏的布局")] {
@@ -186,6 +199,7 @@ import ServiceManagement
         }
         add("撤销上一次跨屏移动", #selector(undo), to: menu).isEnabled = finder.canUndo
         menu.addItem(.separator())
+        add("新通知显示在操作屏", #selector(toggleRule(_:)), to: menu, key: Key.banners, checked: prefs.bool(forKey: Key.banners))
         add("截取操作屏", #selector(fullShot), to: menu)
         add("在操作屏框选或选窗口…", #selector(areaShot), to: menu)
         let keys = submenu("截图快捷键", in: menu)
@@ -227,7 +241,7 @@ import ServiceManagement
     @objc private func toggleRule(_ row: NSMenuItem) {
         guard let key = row.representedObject as? String else { return }
         prefs.set(!prefs.bool(forKey: key), forKey: key)
-        following.cancel()
+        if key != Key.banners { following.cancel() }
         refresh()
     }
 
@@ -309,7 +323,10 @@ import ServiceManagement
         }
     }
     @objc private func launched(_ note: Notification) {
-        if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication { following.launched(app) }
+        if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+            if app.bundleIdentifier == NotificationBannerAX.bundleID { refresh() }
+            following.launched(app)
+        }
     }
     @objc private func terminated(_ note: Notification) {
         if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {

@@ -284,8 +284,8 @@ extension DualDisplayTests {
     }
 
     @MainActor func testCaptureOriginSurvivesPointerMovingToTheOtherActualScreen() throws {
-        let screens = NSScreen.screens
-        guard screens.count == 2 else { throw XCTSkip("Two displays required") }
+        let screens = DisplayTopology.screens
+        guard screens.count == 2 else { throw XCTSkip("Two awake, extended displays required") }
         let history = InteractionDisplay()
         let first = screens[0], second = screens[1]
         let rect = CGDisplayBounds(displayID(second))
