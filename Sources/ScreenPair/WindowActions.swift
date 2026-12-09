@@ -112,6 +112,9 @@ final class WindowActions {
     private enum Evidence: Int { case none, owner, activation, destination, document, window }
 
     func recipient(for result: Result, bundle: String, front: pid_t?, focused: Bool, at time: TimeInterval) -> Action? {
+        // A banner click may open a normal app, but only the banner rule may place
+        // Notification Center itself. Its history and widgets share the same process.
+        guard bundle != NotificationBannerAX.bundleID else { return nil }
         var winner: Action?
         var best = Evidence.none
         var ambiguous = false

@@ -9,6 +9,17 @@ final class WindowActionTests: XCTestCase {
         .action(.init(pid: pid, protected: [original], existing: [original], sheets: [], canHandOff: handoff, openTarget: nil))
     }
 
+    func testClickingANotificationCanOpenItsAppWithoutMovingNotificationCenterAsAnAppWindow() {
+        let actions = WindowActions()
+        let click = actions.arm(source(11), display: 2, since: 1)
+        click.released = 1.1
+        click.activated = 12
+        let history = WindowActions.Result(pid: 11, element: original, kind: .created)
+        XCTAssertNil(actions.recipient(for: history, bundle: NotificationBannerAX.bundleID, front: 11, focused: false, at: 1.2))
+        let opened = WindowActions.Result(pid: 12, element: window, kind: .created)
+        XCTAssertEqual(actions.recipient(for: opened, bundle: "app", front: 12, focused: false, at: 1.3)?.display, 2)
+    }
+
     func testIndependentDelayedResultsRetainTheirRespectiveDisplays() {
         let actions = WindowActions()
         let a = actions.arm(source(11), display: 2, since: 1)
