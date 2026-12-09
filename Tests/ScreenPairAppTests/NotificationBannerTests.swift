@@ -1,21 +1,18 @@
 import AppKit
-import ScreenPairCore
 import XCTest
 @testable import ScreenPair
 
 final class NotificationBannerTests: XCTestCase {
-    func testNewDeliveryUsesTheClickAtArrivalEvenAfterPointerMotionOrALaterClick() {
-        var clicks = ClickDisplayMemory()
-        clicks.remember(2, at: 10)
-        clicks.remember(1, at: 12)
+    func testNewDeliveryUsesThePointerAndVisibleCardsStayPutUntilTheNextDelivery() {
+        var pointer: CGDirectDisplayID = 2
         var stack = NotificationStack<String>()
         stack.update([])
-        stack.update(["first"]) { clicks.target(available: [1, 2], pointer: 1, at: 11) }
+        stack.update(["first"]) { pointer }
         XCTAssertEqual(stack.destination, 2)
-        // Dwell, redraws, hovering and a click elsewhere do not move a visible stack.
-        XCTAssertFalse(stack.update(["first"]) { XCTFail("A redraw requested a new display"); return 1 })
+        pointer = 1
+        XCTAssertFalse(stack.update(["first"]) { XCTFail("A redraw requested a new display"); return pointer })
         XCTAssertEqual(stack.destination, 2)
-        XCTAssertTrue(stack.update(["first", "second"]) { clicks.target(available: [1, 2], pointer: 2, at: 15) })
+        XCTAssertTrue(stack.update(["first", "second"]) { pointer })
         XCTAssertEqual(stack.destination, 1)
         XCTAssertFalse(stack.update(["first"]) { XCTFail("A dismissal requested a new display"); return 2 })
         XCTAssertEqual(stack.destination, 1)
@@ -50,7 +47,7 @@ final class NotificationBannerTests: XCTestCase {
     }
 
     @MainActor func testSingleMirroredAndDisabledDesktopsNeverAttach() {
-        let monitor = NotificationBanners { _ in XCTFail("Asked for a destination on an inactive desktop"); return nil }
+        let monitor = NotificationBanners { XCTFail("Asked for a destination on an inactive desktop"); return nil }
         let primary = DisplayTopology.Output(id: 1, frame: CGRect(x: 0, y: 0, width: 800, height: 600),
                                              scale: 1, available: true, mirrorOf: 0)
         let mirror = DisplayTopology.Output(id: 2, frame: primary.frame, scale: 1, available: true, mirrorOf: 1)
@@ -68,7 +65,7 @@ final class NotificationBannerTests: XCTestCase {
     /// one neutral notification and tests the real system hit region without clicking it.
     @MainActor func testNativeBannerAndHitRegionOnSecondaryDisplay() async throws {
         guard ProcessInfo.processInfo.environment["SCREENPAIR_TEST_NOTIFICATION"] == "1",
-              NotificationBanners.sessionActive, AXIsProcessTrusted(), DisplayTopology.read().isExtended else {
+              DisplayTopology.sessionActive, AXIsProcessTrusted(), DisplayTopology.read().isExtended else {
             throw XCTSkip("Opt in on an unlocked extended desktop with Accessibility")
         }
         let screens = DisplayTopology.screens
@@ -77,19 +74,28 @@ final class NotificationBannerTests: XCTestCase {
         let process = try XCTUnwrap(NSRunningApplication.runningApplications(withBundleIdentifier: NotificationBannerAX.bundleID).first)
         let app = applicationElement(process.processIdentifier)
         var probe = NotificationBannerAX()
-        let oldCards: Set<BannerCard>
-        switch probe.surface(in: app) {
-        case .absent: oldCards = []
-        case let .stack(_, cards): oldCards = Set(cards.map(BannerCard.init))
-        default: throw XCTSkip("Close Notification Center history and check that its AX tree is available")
+        var baseline: Set<BannerCard>?
+        for _ in 0..<12 {
+            switch probe.surface(in: app) {
+            case .absent: baseline = []
+            case let .stack(_, cards): baseline = Set(cards.map(BannerCard.init))
+            case .history: throw XCTSkip("Close Notification Center history to test a transient banner")
+            case .unknown: break
+            }
+            if baseline != nil { break }
+            try await Task.sleep(nanoseconds: 100_000_000)
         }
-        let history = InteractionDisplay()
+        let oldCards = try XCTUnwrap(baseline, "Notification Center did not expose its initial display state")
+        let useDevicePointer = ProcessInfo.processInfo.environment["SCREENPAIR_TEST_SYSTEM_POINTER"] == "1"
+        let pointer = useDevicePointer ? InteractionDisplay() : InteractionDisplay { CGPoint(x: bounds.midX, y: bounds.midY) }
+        guard pointer.screen.map(displayID) == displayID(secondary) else { throw XCTSkip("Place the pointer on the secondary display") }
+        let primary = CGDisplayBounds(CGMainDisplayID())
         for type in [CGEventType.leftMouseDown, .leftMouseUp] {
             let event = try XCTUnwrap(CGEvent(mouseEventSource: nil, mouseType: type,
-                                              mouseCursorPosition: CGPoint(x: bounds.midX, y: bounds.midY), mouseButton: .left))
-            history.receive(type, event: event) // process-local, never posted to the desktop
+                                              mouseCursorPosition: CGPoint(x: primary.midX, y: primary.midY), mouseButton: .left))
+            pointer.receive(type, event: event) // an older click, never posted to the desktop
         }
-        let monitor = NotificationBanners { history.screen(at: $0).map(displayID) }
+        let monitor = NotificationBanners { pointer.screen.map(displayID) }
         monitor.update(enabled: true, topology: DisplayTopology.read())
         defer { monitor.stop() }
         let sender = Process()

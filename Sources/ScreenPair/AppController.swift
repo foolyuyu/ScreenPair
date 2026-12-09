@@ -6,11 +6,11 @@ import ServiceManagement
 @MainActor final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let prefs = UserDefaults.standard
     private let finder = WindowMover()
-    private lazy var following = WindowFollowing(mover: finder, excluded: isExcluded)
+    private lazy var following = WindowFollowing(mover: finder, excluded: isExcluded, interaction: interaction)
     private lazy var layout = LayoutRestore(excluded: isExcluded)
     private let interaction = InteractionDisplay()
-    private lazy var banners = NotificationBanners { [weak self] time in
-        self?.interaction.screen(at: time).map(displayID)
+    private lazy var banners = NotificationBanners { [weak self] in
+        self?.interaction.screen.map(displayID)
     }
     private let screenshots = Screenshots()
     private let shortcuts = ScreenshotShortcuts()
@@ -22,7 +22,6 @@ import ServiceManagement
     private var verifyingCapture = false
     private var shortcutIssue: String?
     private var desktop = DisplayTopology([])
-    private var menuDisplay: CGDirectDisplayID?
     private var lastTrust: Bool?
     private var lastStatus: String?
     private let statusLog = Logger(subsystem: "io.github.foolyuyu.ScreenPair", category: "status")
@@ -67,8 +66,8 @@ import ServiceManagement
         }
         screenshots.didReadDisplay = { [weak self] in self?.recordAccess(true) }
         screenshots.errorHandler = { [weak self] error, display in self?.captureFailed(error, on: display) }
-        following.commandDisplay = { [weak self] in self?.interaction.screen.map(displayID) }
         finder.didPlace = { [weak self] window in self?.layout.claim(window) }
+        following.pendingLayout = { [weak self] window in self?.layout.isPending(window) == true }
         interaction.inputBegan = { [weak self] click in self?.following.newInput(at: click.timestamp) }
         interaction.began = { [weak self] click in self?.following.begin(click) ?? false }
         interaction.completed = { [weak self] click in self?.following.finishClick(at: click.timestamp) }
@@ -110,10 +109,9 @@ import ServiceManagement
         if updated != desktop {
             let wasExtended = desktop.isExtended
             desktop = updated
-            menuDisplay = nil
             dismissNotice()
             if wasExtended && !desktop.isExtended { interaction.stop() }
-            interaction.invalidate(displays: desktop.displays.map(\.id))
+            interaction.topologyChanged()
             if desktop.isExtended { screenshots.topologyChanged() }
             else { screenshots.cancel() }
             layout.topologyChanged()
@@ -156,14 +154,6 @@ import ServiceManagement
         }
     }
 
-    func menuWillOpen(_ menu: NSMenu) {
-        menuDisplay = (interaction.confirmMenuClick(NSApp.currentEvent) ?? interaction.screen).map(displayID)
-    }
-
-    private func menuCommandDisplay() -> CGDirectDisplayID? {
-        interaction.confirmMenuClick(NSApp.currentEvent).map(displayID) ?? menuDisplay ?? interaction.screen.map(displayID)
-    }
-
     func applicationWillTerminate(_ notification: Notification) {
         banners.stop()
         interaction.stop()
@@ -173,11 +163,11 @@ import ServiceManagement
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let destination = interaction.screen?.localizedName ?? "等待显示器"
-        add(desktop.isExtended ? "扩展桌面 · 操作屏 \(destination)" : "单屏或镜像 · 使用系统默认操作", nil, to: menu)
+        add(desktop.isExtended ? "扩展桌面 · 指针所在屏 \(destination)" : "单屏或镜像 · 使用系统默认操作", nil, to: menu)
         if !AXIsProcessTrusted() { add("允许移动窗口…", #selector(requestAccessibility), to: menu) }
         add("暂停窗口跟随和布局恢复", #selector(toggleRule(_:)), to: menu, key: Key.paused, checked: prefs.bool(forKey: Key.paused))
         let rules = submenu("窗口规则", in: menu)
-        for (key, title) in [(Key.dock, "程序坞打开或还原窗口时跟随点击"), (Key.within, "应用操作打开的窗口和对话框跟随点击"),
+        for (key, title) in [(Key.dock, "程序坞打开或还原窗口时跟随指针"), (Key.within, "新窗口和对话框出现在指针所在屏"),
                              (Key.finder, "访达双击文件时跟随到打开它的应用"), (Key.restore, "接回显示器时恢复两块屏的布局")] {
             add(title, #selector(toggleRule(_:)), to: rules, key: key, checked: prefs.bool(forKey: key))
         }
@@ -274,7 +264,7 @@ import ServiceManagement
     @objc private func openCaptureSettings() { privacy("Privacy_ScreenCapture") }
 
     @objc private func checkCapture() {
-        if let display = menuCommandDisplay() { verifyCapture(on: display, showResult: true) }
+        if let display = interaction.screen.map(displayID) { verifyCapture(on: display, showResult: true) }
     }
 
     private func verifyCapture(on display: CGDirectDisplayID, showResult: Bool) {
@@ -349,7 +339,7 @@ import ServiceManagement
         screensChanged()
     }
     @objc private func summon() {
-        if let id = menuCommandDisplay(), let screen = screenWithID(id) { sendWindow(to: screen) }
+        if let screen = interaction.screen { sendWindow(to: screen) }
     }
     @objc private func sendToDisplay(_ row: NSMenuItem) {
         guard let value = row.representedObject as? String, let id = UInt32(value),
@@ -365,7 +355,7 @@ import ServiceManagement
     @objc private func fullShot() { menuShot(.full) }
     @objc private func areaShot() { menuShot(.area) }
     private func menuShot(_ command: ScreenshotCommand) {
-        if let id = menuCommandDisplay() { takeShot(command, on: id, at: ProcessInfo.processInfo.systemUptime) }
+        if let id = interaction.screen.map(displayID) { takeShot(command, on: id, at: ProcessInfo.processInfo.systemUptime) }
     }
     private func takeShot(_ command: ScreenshotCommand, on display: CGDirectDisplayID, at time: TimeInterval) {
         guard !sleeping else { return }
@@ -383,7 +373,7 @@ import ServiceManagement
     }
     @objc private func quit() { NSApplication.shared.terminate(nil) }
     private func alert(_ title: String, _ detail: String, on display: CGDirectDisplayID? = nil) {
-        let target = display ?? menuCommandDisplay()
+        let target = display ?? interaction.screen.map(displayID)
         guard let target, let screen = screenWithID(target) else { return }
         dismissNotice()
         let alert = NSAlert()

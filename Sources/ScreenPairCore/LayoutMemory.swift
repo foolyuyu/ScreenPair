@@ -16,6 +16,7 @@ public struct LayoutMemory<WindowID: Hashable> {
 
     public init() {}
     public var hasPendingMoves: Bool { !pending.isEmpty }
+    public func isPending(_ key: WindowID) -> Bool { pending[key] != nil }
 
     public var trackedWindows: Set<WindowID> {
         var ids = Set(recent.keys)

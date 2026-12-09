@@ -43,6 +43,19 @@ func windowFrame(_ window: AXUIElement) -> CGRect? {
     return CGRect(origin: point, size: size)
 }
 
+/// A background app can create off-Space or ordered-out AX windows in advance.
+/// Only their appearance on the current desktop constitutes a new presentation.
+func windowIsOnScreen(_ window: AXUIElement, pid: pid_t) -> Bool {
+    guard let frame = windowFrame(window),
+          let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
+    return rows.contains { row in
+        guard row[kCGWindowOwnerPID as String] as? pid_t == pid,
+              let rect = row[kCGWindowBounds as String] as? NSDictionary,
+              let bounds = CGRect(dictionaryRepresentation: rect) else { return false }
+        return near(frame, bounds)
+    }
+}
+
 func hitElement(at point: CGPoint) -> AXUIElement? {
     var hit: AXUIElement?
     guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success,

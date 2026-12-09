@@ -55,7 +55,7 @@ final class WindowActions {
     /// may claim ambiguous evidence such as a focus change or an unnamed handoff.
     final class Action {
         let route: Route
-        let display: CGDirectDisplayID
+        let sourceDisplay: CGDirectDisplayID
         let started: TimeInterval
         var released: TimeInterval?
         var activated: pid_t?
@@ -63,7 +63,7 @@ final class WindowActions {
         var delivered = Set<AXUIElement>()
         init(_ route: Route, display: CGDirectDisplayID, started: TimeInterval) {
             self.route = route
-            self.display = display
+            self.sourceDisplay = display
             self.started = started
         }
     }
@@ -128,7 +128,7 @@ final class WindowActions {
                 best = evidence
                 winner = action
                 ambiguous = false
-            } else if evidence != .none, evidence == best, winner !== current, winner?.display != action.display {
+            } else if evidence != .none, evidence == best, winner !== current, winner?.sourceDisplay != action.sourceDisplay {
                 ambiguous = true
             }
         }

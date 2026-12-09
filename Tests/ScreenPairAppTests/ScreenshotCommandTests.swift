@@ -85,7 +85,12 @@ import XCTest
             else { XCTAssertTrue(targetScreen.visibleFrame.contains(panel.frame)) }
         }
         shots.errorHandler = { error, _ in XCTFail(error.localizedDescription) }
-        let history = InteractionDisplay(), shortcuts = ScreenshotShortcuts()
+        func center(_ screen: NSScreen) -> CGPoint {
+            let frame = CGDisplayBounds(displayID(screen))
+            return CGPoint(x: frame.midX, y: frame.midY)
+        }
+        var pointer = center(screens[0])
+        let history = InteractionDisplay(pointer: { pointer }), shortcuts = ScreenshotShortcuts()
         shortcuts.bind(to: history) { command, id, _ in shots.begin(command, on: id) }
         do { try shortcuts.select(.alternate) } catch { throw XCTSkip("Alternate test chord is already in use: \(error)") }
         defer { try? shortcuts.select(.off) }
@@ -95,9 +100,10 @@ import XCTest
             let other = screens[(index + 1) % screens.count]
             for command: ScreenshotCommand in [.full, .area] {
                 let time = GetCurrentEventTime()
-                try click(origin, in: history, at: time - 0.002)
-                try click(other, in: history, at: time + 0.001)
+                try click(other, in: history, at: time - 0.002)
+                pointer = center(origin)
                 try send(command, at: time)
+                pointer = center(other) // neither the capture nor its preview may switch mid-command
                 if command == .area {
                     let picker = try XCTUnwrap(shots.picker)
                     let view = try XCTUnwrap(picker.contentView as? SelectionView)
@@ -128,7 +134,7 @@ import XCTest
         XCTAssertEqual(presentations, 3 * screens.count)
         XCTAssertEqual(reads, 2 * screens.count)
         let time = GetCurrentEventTime()
-        try click(targetScreen, in: history, at: time)
+        pointer = center(targetScreen)
         try send(.area, at: time + 0.0001)
         let picker = try XCTUnwrap(shots.picker)
         let view = try XCTUnwrap(picker.contentView as? SelectionView)

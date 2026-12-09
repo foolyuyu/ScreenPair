@@ -10,12 +10,14 @@ final class WindowEvents {
     func watch(_ pid: pid_t) {
         guard pid != getpid(), observers[pid] == nil else { return }
         var observer: AXObserver?
-        let callback: AXObserverCallback = { _, element, notification, context in
-            guard let context, let pid = processID(of: element) else { return }
+        let callback: AXObserverCallback = { observer, element, notification, context in
+            guard let context else { return }
             let owner = Unmanaged<WindowEvents>.fromOpaque(context).takeUnretainedValue()
+            // A destroyed element may no longer answer AXUIElementGetPid.
+            guard let pid = processID(of: element) ?? owner.observers.first(where: { $0.value === observer })?.key else { return }
             switch notification as String {
             case kAXWindowMiniaturizedNotification: owner.minimized.insert(element)
-            case kAXWindowDeminiaturizedNotification: owner.minimized.remove(element)
+            case kAXWindowDeminiaturizedNotification, kAXUIElementDestroyedNotification: owner.minimized.remove(element)
             default: break
             }
             owner.received?(pid, element, notification as String)
@@ -25,7 +27,7 @@ final class WindowEvents {
         let context = Unmanaged.passUnretained(self).toOpaque()
         var subscribed = false
         for name in [kAXWindowCreatedNotification, kAXCreatedNotification, kAXSheetCreatedNotification, kAXWindowDeminiaturizedNotification,
-                     kAXWindowMiniaturizedNotification, kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification,
+                     kAXWindowMiniaturizedNotification, kAXUIElementDestroyedNotification, kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification,
                      kAXMenuOpenedNotification, kAXMenuClosedNotification, kAXMenuItemSelectedNotification] {
             if AXObserverAddNotification(observer, app, name as CFString, context) == .success { subscribed = true }
         }

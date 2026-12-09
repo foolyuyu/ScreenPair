@@ -1,7 +1,7 @@
 import AppKit
 import ScreenPairCore
 
-/// One source of display identity for mouse-triggered results and subsequent keyboard commands.
+/// Click coordinates identify the control that was used. A new result chooses its own display.
 /// CGEvent coordinates use the same global, upper-left origin as CGDisplayBounds and Accessibility.
 struct DisplayClick {
     let display: CGDirectDisplayID
@@ -28,41 +28,28 @@ final class InteractionDisplay {
     private var pending: Press?
     private var epoch = 0
     private var desktopSince: TimeInterval = 0
-    private var memory = ClickDisplayMemory()
+    private let pointer: () -> CGPoint?
     private var global: Any?
     private var local: Any?
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
 
+    init(pointer: @escaping () -> CGPoint? = { CGEvent(source: nil)?.location }) {
+        self.pointer = pointer
+    }
+
     var screen: NSScreen? { screen(at: .infinity) }
 
-    func screen(at time: TimeInterval) -> NSScreen? {
-        guard time >= desktopSince else { return nil }
-        let screens = DisplayTopology.screens
-        return resolve(in: screens, pointer: NSEvent.mouseLocation, at: time)
+    func screen(at time: TimeInterval, eventPoint: CGPoint? = nil) -> NSScreen? {
+        guard time >= desktopSince, let point = eventPoint ?? pointer() else { return nil }
+        let screens = NSScreen.screens
+        guard let id = DisplayTopology.read(screens).display(at: point) else { return nil }
+        return screens.first { displayID($0) == id }
     }
 
-    func resolve(in screens: [NSScreen], pointer: CGPoint, at time: TimeInterval = .infinity) -> NSScreen? {
-        // A menu action can fire during event tracking, before its mouse-up is dispatched.
-        let pointerScreen = screens.first(where: { NSMouseInRect(pointer, $0.frame, false) })
-        let tracking = pending.flatMap { $0.click.timestamp <= time && ($0.menu || !$0.gesture.dragged) ? $0.click.display : nil }
-        let target = memory.target(available: screens.map(displayID), tracking: tracking, pointer: pointerScreen.map(displayID), at: time)
-        return screens.first(where: { displayID($0) == target })
-    }
-
-    @discardableResult func confirmMenuClick(_ event: NSEvent?) -> NSScreen? {
-        guard let event, [.leftMouseDown, .leftMouseUp, .rightMouseUp].contains(event.type),
-              ProcessInfo.processInfo.systemUptime - event.timestamp < 0.5,
-              let point = event.cgEvent?.location,
-              let screen = DisplayTopology.screens.first(where: { CGDisplayBounds(displayID($0)).contains(point) }) else { return nil }
-        memory.remember(displayID(screen), at: event.timestamp)
-        return screen
-    }
-
-    func invalidate(displays: [CGDirectDisplayID]) {
+    func topologyChanged() {
         interrupt()
         desktopSince = ProcessInfo.processInfo.systemUptime
-        memory.reconcile(displays)
     }
 
     func start() {
@@ -155,11 +142,8 @@ final class InteractionDisplay {
             guard let p = pending, p.click.button == Int(event.getIntegerValueField(.mouseEventButtonNumber)) else { return }
             pending = nil
             let qualifies = p.gesture.qualifies(at: point, modified: false)
-            let time = Double(event.timestamp) / 1e9
-            if qualifies { memory.remember(p.click.display, at: time) }
             route(deferred: deferred) {
                 guard qualifies || p.menu else { self.cancelled?(p.click); return }
-                if !qualifies { self.memory.remember(p.click.display, at: time) }
                 self.completed?(p.click)
             }
         default: break

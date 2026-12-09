@@ -110,7 +110,7 @@ final class NotificationBanners {
         var applied: CGPoint
     }
 
-    private let target: (TimeInterval) -> CGDirectDisplayID?
+    private let target: () -> CGDirectDisplayID?
     private var topology = DisplayTopology([])
     private var observer: AXObserver?
     private var pid: pid_t?
@@ -123,17 +123,12 @@ final class NotificationBanners {
     private var retry: Timer?
     private var queued = false
 
-    init(target: @escaping (TimeInterval) -> CGDirectDisplayID?) { self.target = target }
+    init(target: @escaping () -> CGDirectDisplayID?) { self.target = target }
     deinit { stop() }
     var isMonitoring: Bool { application != nil }
 
-    static var sessionActive: Bool {
-        guard let info = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
-        return info["CGSSessionScreenIsLocked"] as? Bool != true && info[kCGSessionOnConsoleKey as String] as? Bool != false
-    }
-
     func update(enabled: Bool, topology new: DisplayTopology) {
-        guard enabled, new.isExtended, Self.sessionActive,
+        guard enabled, new.isExtended, DisplayTopology.sessionActive,
               let running = NSRunningApplication.runningApplications(withBundleIdentifier: NotificationBannerAX.bundleID).first
         else { stop(); return }
         if topology != new || pid != running.processIdentifier {
@@ -144,7 +139,7 @@ final class NotificationBanners {
         }
         if observer == nil { observe(running.processIdentifier) }
         // The existing three-second app refresh also recovers dropped AX events and process restarts.
-        evaluate(at: ProcessInfo.processInfo.systemUptime)
+        evaluate()
     }
 
     private func observe(_ pid: pid_t) {
@@ -169,7 +164,6 @@ final class NotificationBanners {
     }
 
     private func changed(_ name: String) {
-        let time = ProcessInfo.processInfo.systemUptime
         // The event can precede SwiftUI publishing the new card, including a second
         // delivery in a window that already contains a persistent alert.
         if name == kAXWindowCreatedNotification || name == kAXLayoutChangedNotification || name == kAXFocusedWindowChangedNotification {
@@ -180,7 +174,7 @@ final class NotificationBanners {
         RunLoop.main.perform(inModes: [.common]) { [weak self, weak observer] in
             guard let self, let observer, self.observer === observer else { return }
             self.queued = false
-            self.evaluate(at: time)
+            self.evaluate()
         }
     }
 
@@ -189,15 +183,15 @@ final class NotificationBanners {
         let timer = Timer(timeInterval: 0.12, repeats: false) { [weak self] _ in
             guard let self else { return }
             self.retry = nil
-            self.evaluate(at: ProcessInfo.processInfo.systemUptime)
+            self.evaluate()
         }
         RunLoop.main.add(timer, forMode: .common)
         retry = timer
     }
 
-    private func evaluate(at time: TimeInterval) {
+    private func evaluate() {
         guard let application else { return }
-        guard Self.sessionActive, AXIsProcessTrusted() else { stop(); return }
+        guard DisplayTopology.sessionActive, AXIsProcessTrusted() else { stop(); return }
         switch probe.surface(in: application) {
         case .unknown: return
         case .history:
@@ -209,7 +203,7 @@ final class NotificationBanners {
         case let .stack(host, cards):
             if move?.window != host { move = nil }
             let now = ProcessInfo.processInfo.systemUptime
-            if stack.update(Set(cards.map(BannerCard.init)), chooseDisplay: { target(time) }) {
+            if stack.update(Set(cards.map(BannerCard.init)), chooseDisplay: { target() }) {
                 attemptsLeft = 3
                 settleUntil = now + 0.8
             }
@@ -242,7 +236,7 @@ final class NotificationBanners {
     private func restore() {
         // A lock or a revoked permission can outlive one refresh. Defer the guarded
         // restoration until the desktop and the original process are accessible again.
-        guard let move, Self.sessionActive, AXIsProcessTrusted() else { return }
+        guard let move, DisplayTopology.sessionActive, AXIsProcessTrusted() else { return }
         defer { self.move = nil }
         guard NotificationBannerAX.historyIsOpen(move.application) == false,
               let frame = windowFrame(move.window), close(frame.origin, move.applied) else { return }
