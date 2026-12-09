@@ -78,6 +78,11 @@ final class LayoutRestore {
         sample()
     }
 
+    func isPending(_ window: AXUIElement) -> Bool {
+        guard memory.hasPendingMoves, let pid = processID(of: window) else { return false }
+        return memory.isPending(WindowHandle(pid: pid, element: window))
+    }
+
     /// A user's newer action takes precedence over a reconnect still waiting for this window.
     func claim(_ window: AXUIElement) {
         guard let pid = processID(of: window) else { return }

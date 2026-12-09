@@ -1,8 +1,8 @@
 import AppKit
 import ApplicationServices
 
-/// Only an attributable result can consume a click. Passive focus changes in other apps never
-/// inherit the remembered screen just because the pointer or the keyboard focus changed.
+/// Structural events identify newly presented windows. Reusing an existing window needs
+/// an attributable action; pointer movement by itself never initiates a window move.
 final class WindowFollowing {
     private typealias Action = WindowActions.Action
     private typealias Route = WindowActions.Route
@@ -11,21 +11,33 @@ final class WindowFollowing {
     private let actions = WindowActions()
     private let mover: WindowMover
     private let excluded: (String) -> Bool
+    private let interaction: InteractionDisplay
+    private let selectedWindow: () -> (app: NSRunningApplication, window: AXUIElement?)?
     private let events = WindowEvents()
     var dock = true
     var withinApps = true
     var fromFinder = true
+    var followAppSwitch = false
+    var pendingLayout: (AXUIElement) -> Bool = { _ in false }
     private var enabled = false
-    private var recent: [(result: Result, time: TimeInterval)] = []
+    private var recent: [(result: Result, time: TimeInterval, display: CGDirectDisplayID)] = []
+    private var retry: DispatchWorkItem?
+    private var presented = [AXUIElement: (pid: pid_t, time: TimeInterval)]()
     private var activation: (pid: pid_t, time: TimeInterval)?
     private var launches: [pid_t: TimeInterval] = [:]
-    private var menuSource: (source: Source, display: CGDirectDisplayID)?
-    var commandDisplay: (() -> CGDirectDisplayID?)?
+    private var menuSource: Source?
+    private var pendingSwitch: (origin: pid_t, started: TimeInterval, selection: pid_t?)?
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
-    init(mover: WindowMover, excluded: @escaping (String) -> Bool) {
+    init(mover: WindowMover, excluded: @escaping (String) -> Bool, interaction: InteractionDisplay = InteractionDisplay(),
+         selectedWindow: @escaping () -> (NSRunningApplication, AXUIElement?)? = {
+             guard let app = NSWorkspace.shared.frontmostApplication, app.activationPolicy == .regular else { return nil }
+             return (app, elementAttribute(applicationElement(app.processIdentifier), kAXFocusedWindowAttribute))
+         }) {
         self.mover = mover
         self.excluded = excluded
+        self.interaction = interaction
+        self.selectedWindow = selectedWindow
         events.received = { [weak self] pid, element, notification in self?.received(pid, element, notification) }
     }
 
@@ -38,6 +50,7 @@ final class WindowFollowing {
         } else {
             cancel()
             events.stop()
+            presented.removeAll()
         }
     }
 
@@ -47,8 +60,23 @@ final class WindowFollowing {
 
     func launched(_ app: NSRunningApplication) {
         guard enabled, let bundle = app.bundleIdentifier, !excluded(bundle) else { return }
-        launches[app.processIdentifier] = now
+        let started = now
+        launches[app.processIdentifier] = started
         watch(app)
+        // Some apps have already made their first window by the time AX starts listening.
+        guard withinApps, app.activationPolicy == .regular else { return }
+        for delay in [0.12, 0.5, 1.4, 3.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.enabled, self.withinApps, !app.isTerminated,
+                      self.launches[app.processIdentifier] == started else { return }
+                self.watch(app)
+                guard app.isActive, let screen = self.interaction.screen,
+                      let window = elementAttribute(applicationElement(app.processIdentifier), kAXFocusedWindowAttribute) else { return }
+                if self.dispatch(Result(pid: app.processIdentifier, element: window, kind: .created), at: self.now, on: displayID(screen)) {
+                    self.launches.removeValue(forKey: app.processIdentifier)
+                }
+            }
+        }
     }
 
     func terminated(_ pid: pid_t) {
@@ -56,11 +84,13 @@ final class WindowFollowing {
         actions.forget(pid)
         launches.removeValue(forKey: pid)
         recent.removeAll { $0.result.pid == pid }
-        if menuSource?.source.pid == pid { menuSource = nil }
+        presented = presented.filter { $0.value.pid != pid }
+        if menuSource?.pid == pid { menuSource = nil }
     }
 
     func activated(_ app: NSRunningApplication) {
         watch(app)
+        resolveApplicationSwitch()
         guard enabled, let bundle = app.bundleIdentifier, app.activationPolicy == .regular, !excluded(bundle) else { return }
         activation = (app.processIdentifier, now)
         guard let action = actions.current, now - (action.released ?? action.started) <= 2 else { return }
@@ -70,6 +100,9 @@ final class WindowFollowing {
     }
 
     func cancel() {
+        pendingSwitch = nil
+        retry?.cancel()
+        retry = nil
         actions.cancel()
         activation = nil
         launches.removeAll()
@@ -78,8 +111,37 @@ final class WindowFollowing {
     }
 
     func newInput(at time: TimeInterval) {
+        if let pendingSwitch, time >= pendingSwitch.started { self.pendingSwitch = nil }
         actions.newInput(at: time)
         prune()
+    }
+
+    func switchedApplication(from origin: pid_t, at time: TimeInterval) {
+        guard enabled, followAppSwitch, now - time < 1 else { return }
+        newInput(at: time)
+        pendingSwitch = (origin, time, nil)
+        resolveApplicationSwitch()
+        // Workspace activation and the destination's focused AX window can arrive in either order.
+        for delay in [0.06, 0.2, 0.55, 1.05] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                if self?.pendingSwitch?.started == time { self?.resolveApplicationSwitch() }
+            }
+        }
+    }
+
+    private func resolveApplicationSwitch() {
+        guard let pending = pendingSwitch else { return }
+        guard enabled, followAppSwitch, now - pending.started < 1 else { pendingSwitch = nil; return }
+        guard let (app, window) = selectedWindow(), app.activationPolicy == .regular, !app.isTerminated,
+              app.processIdentifier != pending.origin else { return }
+        let pid = app.processIdentifier
+        guard let bundle = app.bundleIdentifier, !excluded(bundle),
+              pending.selection == nil || pending.selection == pid else { pendingSwitch = nil; return }
+        pendingSwitch?.selection = pid
+        guard let screen = interaction.screen, let window, processID(of: window) == pid,
+              mover.move(window, to: screen, panels: true) else { return }
+        presented[window] = (pid, now)
+        pendingSwitch = nil
     }
 
     func cancelPress(_ click: DisplayClick) {
@@ -190,7 +252,7 @@ final class WindowFollowing {
     private func prepareHiddenWindow(for action: Action) {
         // A hidden app with one window has an unambiguous destination before activation.
         // Do not unhide the process or change a window's minimized state to make it writable.
-        guard action === actions.current, let screen = screenWithID(action.display) else { return }
+        guard action === actions.current, let screen = interaction.screen else { return }
         let window: AXUIElement
         switch action.route {
         case .application(let bundle):
@@ -219,8 +281,13 @@ final class WindowFollowing {
     }
 
     private func received(_ pid: pid_t, _ element: AXUIElement, _ notification: String) {
+        if notification == kAXWindowMiniaturizedNotification || notification == kAXUIElementDestroyedNotification {
+            presented.removeValue(forKey: element)
+            recent.removeAll { $0.result.element == element }
+            return
+        }
         if notification == kAXMenuClosedNotification {
-            if menuSource?.source.pid == pid { menuSource = nil }
+            if menuSource?.pid == pid { menuSource = nil }
             return
         }
         if notification == kAXMenuOpenedNotification || notification == kAXMenuItemSelectedNotification {
@@ -233,63 +300,79 @@ final class WindowFollowing {
         case kAXSheetCreatedNotification: kind = .sheet
         case kAXWindowCreatedNotification: kind = .created
         case kAXCreatedNotification:
-            guard !actions.records.isEmpty, let role = attribute(element, kAXRoleAttribute) as? String,
+            guard withinApps || !actions.records.isEmpty, let role = attribute(element, kAXRoleAttribute) as? String,
                   role == kAXWindowRole || role == kAXSheetRole else { return }
             kind = role == kAXSheetRole ? .sheet : .created
         case kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification: kind = .focus
         default: return
         }
         let result = Result(pid: pid, element: element, kind: kind, focusChanged: kind == .focus)
+        guard (kind != .focus || !actions.records.isEmpty), let screen = interaction.screen else { return }
+        let display = displayID(screen)
         let time = now
         prune()
-        if !dispatch(result, at: time), kind != .focus {
+        if !dispatch(result, at: time, on: display), kind != .focus {
             // The app can post AXWindowCreated before the mouse hit test or workspace
             // activation has returned. Replay only against actions older than this event.
-            recent.append((result, time))
+            if !recent.contains(where: { $0.result.element == element && $0.result.kind == kind }) {
+                recent.append((result, time, display))
+            }
             if recent.count > 24 { recent.removeFirst() }
+            scheduleReplay()
         }
+    }
+
+    private func scheduleReplay() {
+        guard retry == nil, !recent.isEmpty else { return }
+        let work = DispatchWorkItem { [weak self] in
+            self?.retry = nil
+            self?.replay()
+            self?.scheduleReplay()
+        }
+        retry = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: work)
     }
 
     private func replay() {
         prune()
         let buffered = recent
         recent.removeAll()
-        for entry in buffered where !dispatch(entry.result, at: entry.time) { recent.append(entry) }
+        for entry in buffered where !dispatch(entry.result, at: entry.time, on: entry.display) { recent.append(entry) }
     }
 
     private func menuEvent(_ pid: pid_t, selected: Bool) {
         guard enabled, withinApps, pid != getpid(), let owner = NSRunningApplication(processIdentifier: pid),
               owner.activationPolicy != .prohibited, let id = owner.bundleIdentifier, !excluded(id),
-              let display = commandDisplay?() else { return }
+              let display = interaction.screen.map(displayID) else { return }
         if !selected {
             let app = applicationElement(pid)
             let origin = elementAttribute(app, kAXFocusedWindowAttribute).map { [$0] } ?? []
-            menuSource = (Source(pid: pid, protected: origin, existing: windowSet(app),
-                                 sheets: origin.flatMap(sheetsOfWindow), canHandOff: true, openTarget: nil), display)
+            menuSource = Source(pid: pid, protected: origin, existing: windowSet(app),
+                                sheets: origin.flatMap(sheetsOfWindow), canHandOff: true, openTarget: nil)
             return
         }
         let tracked = menuSource
         menuSource = nil
-        if let action = actions.current, case let .action(source) = action.route, source.pid == pid, action.display == display,
+        if let action = actions.current, case let .action(source) = action.route, source.pid == pid, action.sourceDisplay == display,
            action.released.map({ now - $0 < 0.4 }) ?? true {
             finishClick(at: action.started)
             return
         }
         // Keyboard menu selection may have no preceding AXMenuOpened notification.
-        let selection = tracked.flatMap { $0.source.pid == pid ? $0 : nil }
+        let selection = tracked.flatMap { $0.pid == pid ? $0 : nil }
         let time = now
         newInput(at: time)
-        let origin = selection?.source ?? Source(pid: pid, protected: [], existing: nil, sheets: [], canHandOff: true, openTarget: nil)
-        arm(.action(origin), display: selection?.display ?? display, since: time)
+        let origin = selection ?? Source(pid: pid, protected: [], existing: nil, sheets: [], canHandOff: true, openTarget: nil)
+        arm(.action(origin), display: display, since: time)
         finishClick(at: time)
     }
 
     private func poll(_ action: Action) {
-        guard let released = action.released, now - released < 8, screenWithID(action.display) != nil else { return }
+        guard let released = action.released, now - released < 8, let display = interaction.screen.map(displayID) else { return }
         if !action.superseded, case let .action(source) = action.route, let before = source.existing,
            let windows = windowSet(applicationElement(source.pid)) {
             for window in windows.subtracting(before) where !action.delivered.contains(window) {
-                _ = dispatch(Result(pid: source.pid, element: window, kind: .created), at: now, only: action)
+                _ = dispatch(Result(pid: source.pid, element: window, kind: .created), at: now, on: display, only: action)
             }
         }
         guard action === actions.current, let front = NSWorkspace.shared.frontmostApplication,
@@ -297,31 +380,48 @@ final class WindowFollowing {
         let pid = front.processIdentifier
         // A first window may exist before a newly launched process accepts AX subscriptions.
         if let launch = launches[pid], launch >= action.started, action.activated == pid {
-            _ = dispatch(Result(pid: pid, element: focused, kind: .created), at: now, only: action)
+            _ = dispatch(Result(pid: pid, element: focused, kind: .created), at: now, on: display, only: action)
         }
-        _ = dispatch(Result(pid: pid, element: focused, kind: .focus), at: now)
+        _ = dispatch(Result(pid: pid, element: focused, kind: .focus), at: now, on: display)
         if case let .action(source) = action.route, source.pid == front.processIdentifier, source.existing != nil {
             for sheet in sheetsOfWindow(focused) where !source.sheets.contains(sheet) {
-                _ = dispatch(Result(pid: source.pid, element: sheet, kind: .sheet), at: now)
+                _ = dispatch(Result(pid: source.pid, element: sheet, kind: .sheet), at: now, on: display)
             }
         }
     }
 
     /// Route the actual notified element first. No desktop-wide window snapshot, ordering,
     /// activation or hide/show round trip is needed for a creation or restoration.
-    @discardableResult private func dispatch(_ result: Result, at observed: TimeInterval, only expected: Action? = nil) -> Bool {
-        guard !actions.records.isEmpty, let owner = NSRunningApplication(processIdentifier: result.pid),
-              let bundle = owner.bundleIdentifier, !excluded(bundle) else { return false }
+    @discardableResult private func dispatch(_ result: Result, at observed: TimeInterval, on display: CGDirectDisplayID,
+                                             only expected: Action? = nil) -> Bool {
+        guard enabled, let owner = NSRunningApplication(processIdentifier: result.pid),
+              let bundle = owner.bundleIdentifier, bundle != NotificationBannerAX.bundleID, !excluded(bundle) else { return false }
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let focused = result.kind == .focus && front == result.pid &&
             elementAttribute(applicationElement(result.pid), kAXFocusedWindowAttribute) == result.element
-        guard let action = actions.recipient(for: result, bundle: bundle, front: front, focused: focused, at: observed),
-              expected == nil || expected === action else { return false }
-        if action.delivered.contains(result.element) { return true }
+        let action = actions.recipient(for: result, bundle: bundle, front: front, focused: focused, at: observed)
+        if let expected, expected !== action { return false }
+        if action == nil {
+            guard withinApps, owner.activationPolicy == .regular, !owner.isHidden, result.kind != .focus,
+                  result.kind != .restored || dock else { return false }
+        }
+        if action?.delivered.contains(result.element) == true { return true }
+        if let previous = presented[result.element], result.kind != .focus || (action?.started ?? .infinity) <= previous.time {
+            action?.delivered.insert(result.element)
+            return true
+        }
         let target = result.kind == .sheet ? parentWindow(of: result.element) : result.element
-        guard let target, let screen = screenWithID(action.display),
+        guard let target else { return false }
+        if action == nil, pendingLayout(target) {
+            presented[result.element] = (result.pid, observed)
+            return true
+        }
+        let firstDisplay = recent.first { $0.result.element == result.element }?.display ?? display
+        guard let screen = screenWithID(firstDisplay),
+              action != nil || owner.isActive || windowIsOnScreen(target, pid: result.pid),
               mover.move(target, to: screen, panels: true) else { return false }
-        action.delivered.insert(result.element)
+        presented[result.element] = (result.pid, observed)
+        action?.delivered.insert(result.element)
         return true
     }
 }

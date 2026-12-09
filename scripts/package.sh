@@ -23,6 +23,7 @@ done
 lipo -create "${binaries[@]}" -output "$app/Contents/MacOS/ScreenPair"
 strip -S -x "$app/Contents/MacOS/ScreenPair"
 cp Bundle/Info.plist "$app/Contents/Info.plist"
+cp LICENSE "$app/Contents/Resources/LICENSE"
 swift scripts/render-icon.swift "$stage/ScreenPair.iconset"
 iconutil -c icns -o "$app/Contents/Resources/ScreenPair.icns" "$stage/ScreenPair.iconset"
 codesign --force --sign "${SCREENPAIR_SIGN_IDENTITY:--}" --options runtime "$app"

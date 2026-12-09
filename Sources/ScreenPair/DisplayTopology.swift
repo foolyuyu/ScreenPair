@@ -14,6 +14,11 @@ struct DisplayTopology: Equatable {
     let displays: [Output]
     var isExtended: Bool { displays.count > 1 }
 
+    /// Pointer events and Accessibility use global Quartz points, including negative origins.
+    func display(at point: CGPoint) -> CGDirectDisplayID? {
+        displays.first { $0.frame.contains(point) }?.id
+    }
+
     init(_ outputs: [Output]) {
         var independent: [Output] = []
         for output in outputs where output.available && output.mirrorOf == kCGNullDirectDisplay && !output.frame.isEmpty {
@@ -24,10 +29,16 @@ struct DisplayTopology: Equatable {
         displays = independent.sorted { $0.id < $1.id }
     }
 
+    static var sessionActive: Bool {
+        guard let info = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        return info["CGSSessionScreenIsLocked"] as? Bool != true && info[kCGSessionOnConsoleKey as String] as? Bool != false
+    }
+
     static func read(_ screens: [NSScreen] = NSScreen.screens) -> DisplayTopology {
-        DisplayTopology(screens.map { screen in
+        guard sessionActive else { return DisplayTopology([]) }
+        return DisplayTopology(screens.map { screen in
             let id = displayID(screen)
-            return Output(id: id, frame: screen.frame, scale: screen.backingScaleFactor,
+            return Output(id: id, frame: CGDisplayBounds(id), scale: screen.backingScaleFactor,
                           available: CGDisplayIsActive(id) != 0 && CGDisplayIsAsleep(id) == 0,
                           mirrorOf: CGDisplayMirrorsDisplay(id))
         })

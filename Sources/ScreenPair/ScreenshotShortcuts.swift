@@ -61,12 +61,12 @@ final class ScreenshotShortcuts {
     private var standardTap: CFMachPort?
     private var standardKeys = StandardScreenshotKeys()
     private(set) var mode: ShortcutMode = .off
-    private var prepare: (ScreenshotCommand, TimeInterval) -> (() -> Void)? = { _, _ in nil }
+    private var prepare: (ScreenshotCommand, TimeInterval, CGPoint?) -> (() -> Void)? = { _, _, _ in nil }
 
     func bind(to interaction: InteractionDisplay, available: @escaping () -> Bool = { true },
               perform: @escaping (ScreenshotCommand, CGDirectDisplayID, TimeInterval) -> Void) {
-        prepare = { [weak interaction] command, time in
-            guard available(), let screen = interaction?.screen(at: time) else { return nil }
+        prepare = { [weak interaction] command, time, point in
+            guard available(), let screen = interaction?.screen(at: time, eventPoint: point) else { return nil }
             let id = displayID(screen)
             return { perform(command, id, time) }
         }
@@ -127,8 +127,8 @@ final class ScreenshotShortcuts {
                 return pass
             }
             let handled = owner.standardKeys.consume(type, event) { command, time in
-                guard let run = owner.prepare(command, time) else { return false }
-                // Resolve the click display now. Order panels and capture pixels outside the tap.
+                guard let run = owner.prepare(command, time, event.location) else { return false }
+                // Freeze the key-down's pointer display before dispatching the capture.
                 CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) { [weak owner] in
                     if owner?.standardTap === tap { run() }
                 }
@@ -164,7 +164,10 @@ final class ScreenshotShortcuts {
                                            nil, MemoryLayout<EventHotKeyID>.size, nil, &key)
             guard result == noErr, key.signature == instance.signature, instance.mode == .alternate,
                   let command = ScreenshotCommand(rawValue: key.id) else { return OSStatus(eventNotHandledErr) }
-            instance.prepare(command, GetEventTime(event))?()
+            var point = HIPoint.zero
+            let hasPoint = GetEventParameter(event, EventParamName(kEventParamMouseLocation), EventParamType(typeHIPoint),
+                                             nil, MemoryLayout<HIPoint>.size, nil, &point) == noErr
+            instance.prepare(command, GetEventTime(event), hasPoint ? point : nil)?()
             return noErr
         }, 1, &type, Unmanaged.passUnretained(self).toOpaque(), &handler)
         if result != noErr { throw ShortcutError.unavailable }

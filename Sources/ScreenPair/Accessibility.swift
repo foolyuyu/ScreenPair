@@ -43,6 +43,19 @@ func windowFrame(_ window: AXUIElement) -> CGRect? {
     return CGRect(origin: point, size: size)
 }
 
+/// A background app can create off-Space or ordered-out AX windows in advance.
+/// Only their appearance on the current desktop constitutes a new presentation.
+func windowIsOnScreen(_ window: AXUIElement, pid: pid_t) -> Bool {
+    guard let frame = windowFrame(window),
+          let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
+    return rows.contains { row in
+        guard row[kCGWindowOwnerPID as String] as? pid_t == pid,
+              let rect = row[kCGWindowBounds as String] as? NSDictionary,
+              let bounds = CGRect(dictionaryRepresentation: rect) else { return false }
+        return near(frame, bounds)
+    }
+}
+
 func hitElement(at point: CGPoint) -> AXUIElement? {
     var hit: AXUIElement?
     guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success,
@@ -134,16 +147,20 @@ func movable(_ window: AXUIElement, panels: Bool = false) -> Bool {
     return place(window, from: current.frame, at: frame)
 }
 
+@discardableResult func setPosition(_ window: AXUIElement, to origin: CGPoint) -> Bool {
+    var point = origin
+    guard let position = AXValueCreate(.cgPoint, &point) else { return false }
+    return AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position) == .success
+}
+
 private func place(_ window: AXUIElement, from current: CGRect, at frame: CGRect) -> Bool {
     if near(current, frame) { return true }
-    var point = frame.origin
     var size = frame.size
-    guard let position = AXValueCreate(.cgPoint, &point),
-          AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position) == .success else { return false }
+    guard setPosition(window, to: frame.origin) else { return false }
     if current.size != size, let dimensions = AXValueCreate(.cgSize, &size) {
         AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, dimensions)
         // A constrained resize can also adjust the origin on a smaller display.
-        AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position)
+        setPosition(window, to: frame.origin)
     }
     return true
 }

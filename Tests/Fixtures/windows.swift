@@ -8,6 +8,12 @@ final class FixtureActions: NSObject {
     var panels: [NSPanel] = []
     init(target: NSScreen) { self.target = target }
     @objc func mark(_ sender: NSButton) { sender.title = "Item marked" }
+    @objc func performNewWindowShortcut() {
+        guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
+                                           timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0, context: nil,
+                                           characters: "n", charactersIgnoringModifiers: "n", isARepeat: false, keyCode: 45) else { return }
+        _ = NSApp.mainMenu?.performKeyEquivalent(with: event)
+    }
     @objc func panel() {
         let area = target.visibleFrame
         let rect = CGRect(x: area.midX - 60, y: area.midY - 30, width: 120, height: 60)
@@ -24,7 +30,7 @@ let actions = FixtureActions(target: NSScreen.screens.last!)
 let menu = NSMenu()
 let root = menu.addItem(withTitle: "Fixture", action: nil, keyEquivalent: "")
 let commands = NSMenu(title: "Fixture")
-commands.addItem(withTitle: "Show test panel", action: #selector(FixtureActions.panel), keyEquivalent: "").target = actions
+commands.addItem(withTitle: "Show test panel", action: #selector(FixtureActions.panel), keyEquivalent: "n").target = actions
 root.submenu = commands
 app.mainMenu = menu
 var windows: [NSWindow] = []
@@ -48,6 +54,9 @@ for (index, screen) in pair.enumerated() {
         let mark = NSButton(title: "Mark item", target: actions, action: #selector(FixtureActions.mark(_:)))
         mark.frame = CGRect(x: 8, y: 68, width: 105, height: 24)
         window.contentView?.addSubview(mark)
+        let shortcut = NSButton(title: "Run test shortcut", target: actions, action: #selector(FixtureActions.performNewWindowShortcut))
+        shortcut.frame = CGRect(x: 8, y: 98, width: 130, height: 24)
+        window.contentView?.addSubview(shortcut)
     }
     window.ignoresMouseEvents = true
     window.orderBack(nil)

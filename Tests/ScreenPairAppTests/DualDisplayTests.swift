@@ -119,6 +119,11 @@ extension DualDisplayTests {
         return windows.first { attribute($0, kAXTitleAttribute) as? String == name }
     }
 
+    private func center(of display: CGDirectDisplayID) -> CGPoint {
+        let frame = CGDisplayBounds(display)
+        return CGPoint(x: frame.midX, y: frame.midY)
+    }
+
     private func click(on display: CGDirectDisplayID, pid: pid_t) -> DisplayClick {
         let bounds = CGDisplayBounds(display)
         return DisplayClick(display: display, point: CGPoint(x: bounds.midX, y: bounds.midY),
@@ -150,7 +155,7 @@ extension DualDisplayTests {
         let mover = WindowMover()
         var handled = Set<AXUIElement>()
         mover.didPlace = { handled.insert($0) }
-        let following = WindowFollowing(mover: mover, excluded: { $0 != id })
+        let following = WindowFollowing(mover: mover, excluded: { $0 != id }, interaction: InteractionDisplay { self.center(of: target) })
         following.setMonitoring(true, applications: [owner])
         defer { following.setMonitoring(false) }
         XCTAssertEqual(AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue), .success)
@@ -228,7 +233,7 @@ extension DualDisplayTests {
         let mover = WindowMover()
         var handled = Set<AXUIElement>()
         mover.didPlace = { handled.insert($0) }
-        let following = WindowFollowing(mover: mover, excluded: { !allowed.contains($0) })
+        let following = WindowFollowing(mover: mover, excluded: { !allowed.contains($0) }, interaction: InteractionDisplay { self.center(of: source) })
         following.setMonitoring(true, applications: [owner])
         defer { following.setMonitoring(false) }
         XCTAssertEqual(following.begin(click(on: source, pid: owner.processIdentifier), hit: control), command == .menu)
@@ -283,20 +288,80 @@ extension DualDisplayTests {
         XCTAssertEqual(placements, 0)
     }
 
-    @MainActor func testCaptureOriginSurvivesPointerMovingToTheOtherActualScreen() throws {
-        let screens = NSScreen.screens
-        guard screens.count == 2 else { throw XCTSkip("Two displays required") }
-        let history = InteractionDisplay()
-        let first = screens[0], second = screens[1]
-        let rect = CGDisplayBounds(displayID(second))
+    @MainActor func testPointerCrossingWithoutAClickSelectsTheOtherDesktop() throws {
+        let screens = DisplayTopology.screens
+        guard screens.count == 2 else { throw XCTSkip("Two awake, extended displays required") }
+        let first = displayID(screens[0]), second = displayID(screens[1])
+        var location = center(of: first)
+        let input = InteractionDisplay { location }
         for type in [CGEventType.leftMouseDown, .leftMouseUp] {
-            let event = try XCTUnwrap(CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: CGPoint(x: rect.midX, y: rect.midY), mouseButton: .left))
-            history.receive(type, event: event)
+            input.receive(type, event: try XCTUnwrap(CGEvent(mouseEventSource: nil, mouseType: type,
+                                                            mouseCursorPosition: location, mouseButton: .left)))
         }
-        let origin = try XCTUnwrap(history.resolve(in: screens, pointer: CGPoint(x: first.frame.midX, y: first.frame.midY)))
-        XCTAssertEqual(displayID(origin), displayID(second))
-        let preview = previewFrame(in: origin.visibleFrame, image: CGSize(width: 800, height: 600))
-        XCTAssertTrue(second.frame.contains(preview))
+        location = center(of: second)
+        XCTAssertEqual(input.screen.map(displayID), second)
+        // The coordinates carried by a queued key event precede a later pointer move.
+        XCTAssertEqual(input.screen(at: .infinity, eventPoint: center(of: first)).map(displayID), first)
+        input.topologyChanged()
+        XCTAssertNil(input.screen(at: 0, eventPoint: center(of: first)))
+        XCTAssertEqual(input.screen.map(displayID), second)
+    }
+
+    @MainActor func testKeyboardWindowOpensOnThePointerScreenWithoutAnArmedClick() async throws {
+        guard AXIsProcessTrusted() else { throw XCTSkip("The native fixture requires Accessibility") }
+        let fixture = try await startFixture(dockTile: true)
+        defer { fixture.process.terminate() }
+        let owner = try XCTUnwrap(NSRunningApplication(processIdentifier: fixture.process.processIdentifier))
+        let app = applicationElement(owner.processIdentifier)
+        let main = try XCTUnwrap(namedWindow("ScreenPair test 0", in: app))
+        let sibling = try XCTUnwrap(namedWindow("ScreenPair test 1", in: app))
+        let before = try XCTUnwrap(windowFrame(sibling))
+        let trigger = try XCTUnwrap(descendant(main, depth: 4) { attribute($0, kAXTitleAttribute) as? String == "Run test shortcut" })
+        var pointer = fixture.windows[0].display
+        let target = CGDisplayBounds(pointer)
+        let monitor = WindowFollowing(mover: WindowMover(), excluded: { $0 != owner.bundleIdentifier },
+                                      interaction: InteractionDisplay { self.center(of: pointer) })
+        monitor.setMonitoring(true, applications: [owner])
+        defer { monitor.setMonitoring(false) }
+        // Only the fixture's own AppKit menu receives the key equivalent.
+        XCTAssertEqual(AXUIElementPerformAction(trigger, kAXPressAction as CFString), .success)
+        let panel: AXUIElement = try await waitFor("keyboard-created panel on the pointer display") {
+            guard let window = namedWindow("ScreenPair fixture panel", in: app),
+                  let frame = windowFrame(window), target.contains(frame) else { return nil }
+            return window
+        }
+        pointer = fixture.windows[1].display
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertTrue(target.contains(try XCTUnwrap(windowFrame(panel))))
+        XCTAssertTrue(near(before, try XCTUnwrap(windowFrame(sibling))))
+    }
+
+    @MainActor func testCompletedApplicationSwitchRecallsOnlyTheSelectedFixtureWindow() async throws {
+        guard AXIsProcessTrusted() else { throw XCTSkip("The native fixture requires Accessibility") }
+        let fixture = try await startFixture(dockTile: true)
+        defer { fixture.process.terminate() }
+        let app = applicationElement(fixture.process.processIdentifier)
+        let owner = try XCTUnwrap(NSRunningApplication(processIdentifier: fixture.process.processIdentifier))
+        let selected = try XCTUnwrap(namedWindow("ScreenPair test 1", in: app))
+        let other = try XCTUnwrap(namedWindow("ScreenPair test 0", in: app))
+        let before = try XCTUnwrap(windowFrame(selected))
+        let untouched = try XCTUnwrap(windowFrame(other))
+        let destination = fixture.windows[0].display
+        let monitor = WindowFollowing(mover: WindowMover(), excluded: { $0 != owner.bundleIdentifier },
+                                      interaction: InteractionDisplay { self.center(of: destination) },
+                                      selectedWindow: { (owner, selected) })
+        monitor.setMonitoring(true, applications: [owner])
+        defer { monitor.setMonitoring(false) }
+        monitor.switchedApplication(from: getpid(), at: ProcessInfo.processInfo.systemUptime)
+        XCTAssertTrue(near(before, try XCTUnwrap(windowFrame(selected))))
+        monitor.followAppSwitch = true
+        monitor.switchedApplication(from: owner.processIdentifier, at: ProcessInfo.processInfo.systemUptime)
+        XCTAssertTrue(near(before, try XCTUnwrap(windowFrame(selected))))
+        monitor.switchedApplication(from: getpid(), at: ProcessInfo.processInfo.systemUptime)
+        let _: Bool = try await waitFor("the selected window reaches the pointer screen") {
+            windowFrame(selected).map { CGDisplayBounds(destination).contains($0) } == true ? true : nil
+        }
+        XCTAssertTrue(near(untouched, try XCTUnwrap(windowFrame(other))))
     }
 }
 
@@ -313,7 +378,9 @@ extension DualDisplayTests {
         let mover = WindowMover()
         var placed = Set<AXUIElement>()
         mover.didPlace = { placed.insert($0) }
-        let following = WindowFollowing(mover: mover, excluded: { $0 != bundle })
+        var pointerDisplay = fixtures[0].windows[0].display
+        let following = WindowFollowing(mover: mover, excluded: { $0 != bundle },
+                                        interaction: InteractionDisplay { self.center(of: pointerDisplay) })
         following.setMonitoring(true, applications: owners)
         defer { following.setMonitoring(false) }
         var controls = [AXUIElement]()
@@ -326,15 +393,17 @@ extension DualDisplayTests {
             siblings.append((sibling, try XCTUnwrap(windowFrame(sibling))))
             let button = try XCTUnwrap(descendant(source, depth: 4) { attribute($0, kAXTitleAttribute) as? String == "Show test panel" })
             controls.append(button)
-            _ = following.begin(click(on: fixture.windows[i].display, pid: pid), hit: button)
+            pointerDisplay = fixture.windows[i].display
+            _ = following.begin(click(on: pointerDisplay, pid: pid), hit: button)
             following.finishClick()
         }
         for i in [1, 0] {
+            pointerDisplay = fixtures[i].windows[1 - i].display
             XCTAssertEqual(AXUIElementPerformAction(controls[i], kAXPressAction as CFString), .success)
             let app = applicationElement(fixtures[i].process.processIdentifier)
-            let _: Bool = try await waitFor("independent panel on its originating screen") {
+            let _: Bool = try await waitFor("delayed panel on the current pointer display") {
                 guard let panel = namedWindow("ScreenPair fixture panel", in: app), placed.contains(panel),
-                      let frame = windowFrame(panel), CGDisplayBounds(fixtures[i].windows[i].display).contains(frame) else { return nil }
+                      let frame = windowFrame(panel), CGDisplayBounds(pointerDisplay).contains(frame) else { return nil }
                 return true
             }
         }

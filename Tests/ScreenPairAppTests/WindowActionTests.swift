@@ -9,7 +9,18 @@ final class WindowActionTests: XCTestCase {
         .action(.init(pid: pid, protected: [original], existing: [original], sheets: [], canHandOff: handoff, openTarget: nil))
     }
 
-    func testIndependentDelayedResultsRetainTheirRespectiveDisplays() {
+    func testClickingANotificationCanOpenItsAppWithoutMovingNotificationCenterAsAnAppWindow() {
+        let actions = WindowActions()
+        let click = actions.arm(source(11), display: 2, since: 1)
+        click.released = 1.1
+        click.activated = 12
+        let history = WindowActions.Result(pid: 11, element: original, kind: .created)
+        XCTAssertNil(actions.recipient(for: history, bundle: NotificationBannerAX.bundleID, front: 11, focused: false, at: 1.2))
+        let opened = WindowActions.Result(pid: 12, element: window, kind: .created)
+        XCTAssertEqual(actions.recipient(for: opened, bundle: "app", front: 12, focused: false, at: 1.3)?.sourceDisplay, 2)
+    }
+
+    func testDelayedResultsRemainAttributableToTheirOwnCommands() {
         let actions = WindowActions()
         let a = actions.arm(source(11), display: 2, since: 1)
         a.released = 1.1
@@ -18,14 +29,14 @@ final class WindowActionTests: XCTestCase {
         for (pid, display): (pid_t, UInt32) in [(12, 1), (11, 2)] {
             for kind: WindowActions.ResultKind in [.created, .sheet, .restored] {
                 let result = WindowActions.Result(pid: pid, element: window, kind: kind)
-                XCTAssertEqual(actions.recipient(for: result, bundle: "app", front: 12, focused: false, at: 6)?.display, display)
+                XCTAssertEqual(actions.recipient(for: result, bundle: "app", front: 12, focused: false, at: 6)?.sourceDisplay, display)
             }
         }
         let focus = WindowActions.Result(pid: 11, element: window, kind: .focus)
         XCTAssertNil(actions.recipient(for: focus, bundle: "app", front: 11, focused: true, at: 2.3))
         actions.prune(at: 16)
         let late = WindowActions.Result(pid: 12, element: window, kind: .created)
-        XCTAssertEqual(actions.recipient(for: late, bundle: "app", front: 12, focused: false, at: 20)?.display, 1)
+        XCTAssertEqual(actions.recipient(for: late, bundle: "app", front: 12, focused: false, at: 20)?.sourceDisplay, 1)
         XCTAssertNil(actions.recipient(for: late, bundle: "app", front: 11, focused: false, at: 20))
         actions.newInput(at: 21)
         actions.prune(at: 21)
@@ -50,13 +61,13 @@ final class WindowActionTests: XCTestCase {
         let press = actions.arm(source(22), display: 2, since: 2)
         press.released = 2.1
         let created = WindowActions.Result(pid: 21, element: window, kind: .created)
-        XCTAssertEqual(actions.recipient(for: created, bundle: "target", front: 22, focused: false, at: 2.2)?.display, 1)
+        XCTAssertEqual(actions.recipient(for: created, bundle: "target", front: 22, focused: false, at: 2.2)?.sourceDisplay, 1)
         press.activated = 21
-        XCTAssertEqual(actions.recipient(for: created, bundle: "target", front: 21, focused: false, at: 2.3)?.display, 2)
+        XCTAssertEqual(actions.recipient(for: created, bundle: "target", front: 21, focused: false, at: 2.3)?.sourceDisplay, 2)
         let reused = WindowActions.Result(pid: 21, element: original, kind: .focus)
         XCTAssertNil(actions.recipient(for: reused, bundle: "target", front: 21, focused: true, at: 2.4))
         actions.newInput(at: 2.5)
-        XCTAssertEqual(actions.recipient(for: created, bundle: "target", front: 21, focused: false, at: 2.6)?.display, 1)
+        XCTAssertEqual(actions.recipient(for: created, bundle: "target", front: 21, focused: false, at: 2.6)?.sourceDisplay, 1)
     }
 
     func testLaterGestureInSameAppSupersedesAnUnidentifiableEarlierClick() {
@@ -78,7 +89,7 @@ final class WindowActionTests: XCTestCase {
         let notice = WindowActions.Result(pid: 11, element: window, kind: .focus, focusChanged: true)
         let clicked = WindowActions.Result(pid: 11, element: original, kind: .focus, focusChanged: true)
         XCTAssertNil(actions.recipient(for: poll, bundle: "", front: 11, focused: true, at: 1.2))
-        XCTAssertEqual(actions.recipient(for: notice, bundle: "", front: 11, focused: true, at: 1.2)?.display, 2)
+        XCTAssertEqual(actions.recipient(for: notice, bundle: "", front: 11, focused: true, at: 1.2)?.sourceDisplay, 2)
         XCTAssertNil(actions.recipient(for: clicked, bundle: "", front: 11, focused: true, at: 1.2))
     }
 
@@ -88,7 +99,7 @@ final class WindowActionTests: XCTestCase {
         actions.newInput(at: 2)
         let right = WindowActions.Result(pid: 23, element: window, kind: .restored)
         let wrong = WindowActions.Result(pid: 23, element: original, kind: .restored)
-        XCTAssertEqual(actions.recipient(for: right, bundle: "", front: nil, focused: false, at: 2.1)?.display, 2)
+        XCTAssertEqual(actions.recipient(for: right, bundle: "", front: nil, focused: false, at: 2.1)?.sourceDisplay, 2)
         XCTAssertNil(actions.recipient(for: wrong, bundle: "", front: nil, focused: false, at: 2.1))
     }
 }
