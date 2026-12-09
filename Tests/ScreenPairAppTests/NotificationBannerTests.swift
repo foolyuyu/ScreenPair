@@ -3,6 +3,29 @@ import XCTest
 @testable import ScreenPair
 
 final class NotificationBannerTests: XCTestCase {
+    func testCardsUnderAnonymousContainersAreCollectedWithoutReadingTheirContent() {
+        let containers = ["dialog": ["scroll", "controls"], "scroll": ["banner", "group"], "group": ["alert"]]
+        let cards = NotificationBannerAX.cards(in: "dialog", kind: { node in
+            switch node {
+            case "banner", "alert": return .card
+            case "controls": return .other
+            default: return .container
+            }
+        }, children: { node in
+            XCTAssertNotNil(containers[node], "Tried to read a card's contents or an unrelated control")
+            return containers[node]
+        })
+        XCTAssertEqual(cards.map(Set.init), ["alert", "banner"])
+    }
+
+    func testIncompleteOrCyclicTreesAreNeverReportedAsADeliveryOrDismissal() {
+        let partial = NotificationBannerAX.cards(in: 0, kind: { $0 == 2 ? .card : .container },
+                                                children: { $0 == 0 ? [1, 2] : nil })
+        XCTAssertNil(partial)
+        XCTAssertNil(NotificationBannerAX.cards(in: 0, kind: { _ in .container }, children: { [$0] }))
+        XCTAssertEqual(NotificationBannerAX.cards(in: 0, kind: { _ in .other }, children: { _ in [] }), [])
+    }
+
     func testNewDeliveryUsesThePointerAndVisibleCardsStayPutUntilTheNextDelivery() {
         var pointer: CGDirectDisplayID = 2
         var stack = NotificationStack<String>()
@@ -61,16 +84,26 @@ final class NotificationBannerTests: XCTestCase {
         XCTAssertFalse(monitor.isMonitoring)
     }
 
-    /// Opt in on an unlocked test desktop with Script Editor banners enabled. This sends
-    /// one neutral notification and tests the real system hit region without clicking it.
-    @MainActor func testNativeBannerAndHitRegionOnSecondaryDisplay() async throws {
+    /// Send a neutral banner to each connected desktop and check its real hit region.
+    /// With one desktop the system presents the banner and the router stays inactive.
+    @MainActor func testNativeBannerAndHitRegionOnConnectedDisplays() async throws {
         guard ProcessInfo.processInfo.environment["SCREENPAIR_TEST_NOTIFICATION"] == "1",
-              DisplayTopology.sessionActive, AXIsProcessTrusted(), DisplayTopology.read().isExtended else {
-            throw XCTSkip("Opt in on an unlocked extended desktop with Accessibility")
+              DisplayTopology.sessionActive, AXIsProcessTrusted(), !DisplayTopology.screens.isEmpty else {
+            throw XCTSkip("Opt in on an unlocked desktop with Accessibility")
         }
-        let screens = DisplayTopology.screens
-        let secondary = try XCTUnwrap(screens.first { displayID($0) != CGMainDisplayID() })
-        let bounds = CGDisplayBounds(displayID(secondary))
+        if ProcessInfo.processInfo.environment["SCREENPAIR_TEST_SYSTEM_POINTER"] == "1" {
+            let pointer = InteractionDisplay()
+            try await checkBanner(on: XCTUnwrap(pointer.screen), pointer: pointer)
+        } else {
+            for screen in DisplayTopology.screens {
+                let bounds = CGDisplayBounds(displayID(screen))
+                try await checkBanner(on: screen, pointer: InteractionDisplay { CGPoint(x: bounds.midX, y: bounds.midY) })
+            }
+        }
+    }
+
+    @MainActor private func checkBanner(on screen: NSScreen, pointer: InteractionDisplay) async throws {
+        let bounds = CGDisplayBounds(displayID(screen))
         let process = try XCTUnwrap(NSRunningApplication.runningApplications(withBundleIdentifier: NotificationBannerAX.bundleID).first)
         let app = applicationElement(process.processIdentifier)
         var probe = NotificationBannerAX()
@@ -86,21 +119,21 @@ final class NotificationBannerTests: XCTestCase {
             try await Task.sleep(nanoseconds: 100_000_000)
         }
         let oldCards = try XCTUnwrap(baseline, "Notification Center did not expose its initial display state")
-        let useDevicePointer = ProcessInfo.processInfo.environment["SCREENPAIR_TEST_SYSTEM_POINTER"] == "1"
-        let pointer = useDevicePointer ? InteractionDisplay() : InteractionDisplay { CGPoint(x: bounds.midX, y: bounds.midY) }
-        guard pointer.screen.map(displayID) == displayID(secondary) else { throw XCTSkip("Place the pointer on the secondary display") }
-        let primary = CGDisplayBounds(CGMainDisplayID())
+        XCTAssertEqual(pointer.screen.map(displayID), displayID(screen))
+        let other = DisplayTopology.screens.first { displayID($0) != displayID(screen) } ?? screen
+        let previous = CGDisplayBounds(displayID(other))
         for type in [CGEventType.leftMouseDown, .leftMouseUp] {
             let event = try XCTUnwrap(CGEvent(mouseEventSource: nil, mouseType: type,
-                                              mouseCursorPosition: CGPoint(x: primary.midX, y: primary.midY), mouseButton: .left))
+                                              mouseCursorPosition: CGPoint(x: previous.midX, y: previous.midY), mouseButton: .left))
             pointer.receive(type, event: event) // an older click, never posted to the desktop
         }
         let monitor = NotificationBanners { pointer.screen.map(displayID) }
         monitor.update(enabled: true, topology: DisplayTopology.read())
         defer { monitor.stop() }
+        XCTAssertEqual(monitor.isMonitoring, DisplayTopology.read().isExtended)
         let sender = Process()
         sender.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        sender.arguments = ["-e", #"display notification "正在验证外接屏的原生通知位置。" with title "ScreenPair 通知测试""#]
+        sender.arguments = ["-e", #"display notification "正在验证这块屏幕的通知位置。" with title "ScreenPair 通知测试""#]
         try sender.run()
         defer { if sender.isRunning { sender.terminate() } }
         var sawNewCard = false
@@ -110,7 +143,8 @@ final class NotificationBannerTests: XCTestCase {
             guard case let .stack(_, cards) = probe.surface(in: app) else { continue }
             for card in cards where !oldCards.contains(BannerCard(card)) {
                 sawNewCard = true
-                guard let frame = windowFrame(card), bounds.contains(frame) else { continue }
+                guard let frame = windowFrame(card), bounds.contains(frame),
+                      bounds.maxX - frame.maxX < 80, frame.minY - bounds.minY < 190 else { continue }
                 sawOnScreen = true
                 var hit = hitElement(at: CGPoint(x: frame.midX, y: frame.midY))
                 for _ in 0..<10 {
@@ -120,6 +154,6 @@ final class NotificationBannerTests: XCTestCase {
                 }
             }
         }
-        XCTFail("Real notification appeared: \(sawNewCard); card inside secondary display: \(sawOnScreen); hit did not resolve to the new card")
+        XCTFail("\(screen.localizedName): new card appeared=\(sawNewCard), top right=\(sawOnScreen), hit did not reach the new card")
     }
 }

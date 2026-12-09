@@ -83,7 +83,7 @@ final class DualDisplayTests: XCTestCase {
         }
         let fixture = try await startFixture()
         defer { fixture.process.terminate() }
-        XCTAssertEqual(fixture.windows.count, 2)
+        XCTAssertEqual(Set(fixture.windows.map(\.display)), Set(DisplayTopology.screens.map(displayID)))
         for (index, item) in fixture.windows.enumerated() {
             let rows = try XCTUnwrap(CGWindowListCopyWindowInfo(.optionIncludingWindow, item.window) as? [[String: Any]])
             let bounds = try XCTUnwrap(rows.first?[kCGWindowBounds as String] as? NSDictionary)
@@ -97,8 +97,11 @@ final class DualDisplayTests: XCTestCase {
             let bitmap = NSBitmapImageRep(cgImage: image)
             let sample = try XCTUnwrap(bitmap.colorAt(x: image.width * 4 / 5, y: image.height / 2)?.usingColorSpace(.deviceRGB))
             XCTAssertGreaterThan(sample.alphaComponent, 0.8)
-            if index == 0 { XCTAssertGreaterThan(sample.redComponent, sample.greenComponent + 0.2) }
-            else { XCTAssertGreaterThan(sample.greenComponent, sample.redComponent + 0.2) }
+            let components = [sample.redComponent, sample.greenComponent, sample.blueComponent]
+            let dominant = index % components.count
+            for channel in components.indices where channel != dominant {
+                XCTAssertGreaterThan(components[dominant], components[channel] + 0.2)
+            }
         }
     }
 }
@@ -289,22 +292,27 @@ extension DualDisplayTests {
     }
 
     @MainActor func testPointerCrossingWithoutAClickSelectsTheOtherDesktop() throws {
-        let screens = DisplayTopology.screens
-        guard screens.count == 2 else { throw XCTSkip("Two awake, extended displays required") }
-        let first = displayID(screens[0]), second = displayID(screens[1])
-        var location = center(of: first)
+        let ids = DisplayTopology.screens.map(displayID)
+        guard ids.count > 1 else { throw XCTSkip("Two or more independent desktops required") }
+        var location = CGPoint.zero
         let input = InteractionDisplay { location }
-        for type in [CGEventType.leftMouseDown, .leftMouseUp] {
-            input.receive(type, event: try XCTUnwrap(CGEvent(mouseEventSource: nil, mouseType: type,
-                                                            mouseCursorPosition: location, mouseButton: .left)))
+        for origin in ids {
+            location = center(of: origin)
+            for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+                input.receive(type, event: try XCTUnwrap(CGEvent(mouseEventSource: nil, mouseType: type,
+                                                                mouseCursorPosition: location, mouseButton: .left)))
+            }
+            for destination in ids where destination != origin {
+                location = center(of: destination)
+                XCTAssertEqual(input.screen.map(displayID), destination)
+                // A queued key event still uses the location it captured at key-down.
+                XCTAssertEqual(input.screen(at: .infinity, eventPoint: center(of: origin)).map(displayID), origin)
+            }
         }
-        location = center(of: second)
-        XCTAssertEqual(input.screen.map(displayID), second)
-        // The coordinates carried by a queued key event precede a later pointer move.
-        XCTAssertEqual(input.screen(at: .infinity, eventPoint: center(of: first)).map(displayID), first)
+        let beforeChange = input.screen.map(displayID)
         input.topologyChanged()
-        XCTAssertNil(input.screen(at: 0, eventPoint: center(of: first)))
-        XCTAssertEqual(input.screen.map(displayID), second)
+        XCTAssertNil(input.screen(at: 0, eventPoint: location))
+        XCTAssertEqual(input.screen.map(displayID), beforeChange)
     }
 
     @MainActor func testKeyboardWindowOpensOnThePointerScreenWithoutAnArmedClick() async throws {

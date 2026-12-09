@@ -35,13 +35,15 @@ root.submenu = commands
 app.mainMenu = menu
 var windows: [NSWindow] = []
 var metadata: [[String: UInt32]] = []
-let pair = NSScreen.screens.count == 1 ? [NSScreen.screens[0], NSScreen.screens[0]] : Array(NSScreen.screens.prefix(2))
-for (index, screen) in pair.enumerated() {
+let screens = NSScreen.screens
+let destinations = screens.count == 1 ? screens + screens : screens
+let colors: [NSColor] = [.systemRed, .systemGreen, .systemBlue]
+for (index, screen) in destinations.enumerated() {
     let frame = screen.visibleFrame
     let rect = CGRect(x: frame.midX - 100 + CGFloat(index * 25), y: frame.midY - 70, width: 200, height: 140)
     let window = NSWindow(contentRect: rect, styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
     window.title = "ScreenPair test \(index)"
-    window.backgroundColor = index == 0 ? .systemRed : .systemGreen
+    window.backgroundColor = colors[index % colors.count]
     if index == 0 {
         let button = NSButton(title: "Show test panel", target: actions, action: #selector(FixtureActions.panel))
         button.frame = CGRect(x: 8, y: 4, width: 120, height: 24)
