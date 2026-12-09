@@ -8,6 +8,15 @@ case "${1:---universal}" in
     *) echo "Usage: $0 [--native|--universal]" >&2; exit 2 ;;
 esac
 version="$(plutil -extract CFBundleShortVersionString raw Bundle/Info.plist)"
+identity="${SCREENPAIR_SIGN_IDENTITY:-}"
+pin="$HOME/Library/Application Support/ScreenPair/signing-identity"
+if [[ -z "$identity" && -e "$pin" ]]; then
+    identity="$(cat "$pin")"
+    if [[ ! "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
+        echo "The signing-identity file must contain one certificate SHA-1 fingerprint." >&2
+        exit 2
+    fi
+fi
 mkdir -p dist
 stage="$(mktemp -d "$PWD/dist/.package.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
@@ -26,7 +35,7 @@ cp Bundle/Info.plist "$app/Contents/Info.plist"
 cp LICENSE "$app/Contents/Resources/LICENSE"
 swift scripts/render-icon.swift "$stage/ScreenPair.iconset"
 iconutil -c icns -o "$app/Contents/Resources/ScreenPair.icns" "$stage/ScreenPair.iconset"
-codesign --force --sign "${SCREENPAIR_SIGN_IDENTITY:--}" --options runtime "$app"
+codesign --force --sign "${identity:--}" --options runtime "$app"
 codesign --verify --strict "$app"
 archive="ScreenPair-$version-$variant.zip"
 ditto -c -k --keepParent --norsrc --noextattr "$app" "$stage/$archive"

@@ -76,7 +76,9 @@ swift test
 ./scripts/package.sh --native
 ```
 
-运行 `./scripts/package.sh --universal` 生成双架构 ZIP 和 SHA-256 校验文件。持续维护签名构建时，可通过环境变量 `SCREENPAIR_SIGN_IDENTITY` 指定同一个代码签名身份。使用 `ScreenPair.app/Contents/MacOS/ScreenPair --diagnose` 可以查看当前启动环境识别到的显示器数量和两项权限状态。终端和从访达启动的应用可能拥有不同的授权，日常使用以菜单里的「验证截屏权限」为准。应用退出后，可通过 `open -g -a /path/to/ScreenPair.app --args --verify-capture` 让新启动的菜单栏进程执行同一项验证。结果写入子系统 `io.github.foolyuyu.ScreenPair` 的 `status` 日志。
+运行 `./scripts/package.sh --universal` 生成双架构 ZIP 和 SHA-256 校验文件。本机长期使用时，可以把钥匙串中代码签名证书的 40 位 SHA-1 指纹写入 `~/Library/Application Support/ScreenPair/signing-identity`。之后打包会使用这张证书，证书或私钥缺失会报错。首次从临时签名切换时需要重新授权一次，后续使用相同应用标识、签名身份和安装路径更新，macOS 通常可以沿用权限。要对单次打包指定签名，可设置 `SCREENPAIR_SIGN_IDENTITY`。两种配置都缺省时使用临时签名。
+
+使用 `ScreenPair.app/Contents/MacOS/ScreenPair --diagnose` 可以查看当前启动环境识别到的显示器数量和两项权限状态。终端和从访达启动的应用可能拥有不同的授权，日常使用以菜单里的「验证截屏权限」为准。应用退出后，可通过 `open -g -a /path/to/ScreenPair.app --args --verify-capture` 让新启动的菜单栏进程执行同一项验证。结果写入子系统 `io.github.foolyuyu.ScreenPair` 的 `status` 日志。
 
 ### 可选的外接屏亮度映射
 
