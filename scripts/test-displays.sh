@@ -15,5 +15,10 @@ cat > "$bundle/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 swiftc Tests/Fixtures/windows.swift -o "$bundle/MacOS/windows"
+helper="$bundle/Helpers/ScreenPairDialogHost.app/Contents"
+mkdir -p "$helper/MacOS"
+cp "$bundle/MacOS/windows" "$helper/MacOS/windows"
+cp "$bundle/Info.plist" "$helper/Info.plist"
+plutil -replace CFBundleIdentifier -string io.github.foolyuyu.ScreenPair.fixture.dialoghost "$helper/Info.plist"
 if [[ $# -eq 0 ]]; then set -- --filter DualDisplayTests; fi
-SCREENPAIR_FIXTURE="$bundle/MacOS/windows" swift test "$@"
+SCREENPAIR_DIALOG_FIXTURE="$helper/MacOS/windows" SCREENPAIR_FIXTURE="$bundle/MacOS/windows" swift test "$@"

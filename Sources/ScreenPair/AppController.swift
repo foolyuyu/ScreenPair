@@ -74,8 +74,9 @@ import ServiceManagement
         interaction.completed = { [weak self] click in self?.following.finishClick(at: click.timestamp) }
         interaction.cancelled = { [weak self] click in self?.following.cancelPress(click) }
         interaction.interrupted = { [weak self] in self?.following.cancel() }
+        interaction.keyboardCommand = { [weak self] pid, display, time in self?.following.command(in: pid, on: display, at: time) }
         interaction.frontmostPID = { [weak self] in self?.lastRegularApp?.processIdentifier }
-        interaction.switchedApplication = { [weak self] origin, time in self?.following.switchedApplication(from: origin, at: time) }
+        interaction.switchedApplication = { [weak self] origin, time, display in self?.following.switchedApplication(from: origin, at: time, on: display) }
         screenshots.preview.willOpen = { [weak self] url, reveal, display in
             if let target = OpenTarget.forURL(url, reveal: reveal) { self?.following.opening(target, on: display) }
         }
@@ -123,7 +124,7 @@ import ServiceManagement
         following.followAppSwitch = prefs.bool(forKey: Key.appSwitch)
         if desktop.isExtended {
             if let lastTrust, lastTrust != trusted { interaction.stop() }
-            interaction.start(watchingSwitcher: windowsOn && following.followAppSwitch)
+            interaction.start(watchingSwitcher: windowsOn && following.followAppSwitch, watchingCommands: windowsOn && prefs.bool(forKey: Key.within))
         }
         lastTrust = trusted
         banners.update(enabled: trusted && !sleeping && prefs.bool(forKey: Key.banners), topology: desktop)

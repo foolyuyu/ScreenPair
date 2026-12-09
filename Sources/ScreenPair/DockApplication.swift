@@ -19,7 +19,7 @@ struct DockApplication {
         return path.count > contents.count && path.starts(with: contents)
     }
 
-    private func owns(_ app: NSRunningApplication) -> Bool {
+    func owns(_ app: NSRunningApplication) -> Bool {
         if app.processIdentifier == root.processIdentifier { return true }
         guard app.activationPolicy != .regular, let url = app.bundleURL, let rootURL = root.bundleURL else { return false }
         return Self.contains(helper: url, in: rootURL)

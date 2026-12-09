@@ -43,17 +43,28 @@ func windowFrame(_ window: AXUIElement) -> CGRect? {
     return CGRect(origin: point, size: size)
 }
 
-/// A background app can create off-Space or ordered-out AX windows in advance.
-/// Only their appearance on the current desktop constitutes a new presentation.
-func windowIsOnScreen(_ window: AXUIElement, pid: pid_t) -> Bool {
-    guard let frame = windowFrame(window),
-          let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
-    return rows.contains { row in
-        guard row[kCGWindowOwnerPID as String] as? pid_t == pid,
-              let rect = row[kCGWindowBounds as String] as? NSDictionary,
-              let bounds = CGRect(dictionaryRepresentation: rect) else { return false }
-        return near(frame, bounds)
+private func serverFrame(_ row: [String: Any], matches frame: CGRect, owner pid: pid_t) -> Bool {
+    guard row[kCGWindowOwnerPID as String] as? pid_t == pid, let raw = row[kCGWindowBounds as String] as? NSDictionary,
+          let bounds = CGRect(dictionaryRepresentation: raw) else { return false }
+    return near(frame, bounds)
+}
+
+/// Keep the WindowServer identity when a single surface matches the selected AX window.
+func serverWindowID(for frame: CGRect, pid: pid_t) -> CGWindowID? {
+    let rows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    let matches = rows.filter { serverFrame($0, matches: frame, owner: pid) }
+    return matches.count == 1 ? matches[0][kCGWindowNumber as String] as? CGWindowID : nil
+}
+
+func windowIsOnScreen(_ window: AXUIElement, pid: pid_t, id: CGWindowID? = nil) -> Bool {
+    guard let frame = windowFrame(window) else { return false }
+    let options: CGWindowListOption = id == nil ? [.optionOnScreenOnly, .excludeDesktopElements] : [.optionAll, .excludeDesktopElements]
+    guard let rows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return false }
+    if let id, let row = rows.first(where: { $0[kCGWindowNumber as String] as? CGWindowID == id }) {
+        return row[kCGWindowIsOnscreen as String] as? Bool == true && serverFrame(row, matches: frame, owner: pid)
     }
+    // Some toolkits replace the underlying surface during a full-screen transition.
+    return rows.contains { (id == nil || $0[kCGWindowIsOnscreen as String] as? Bool == true) && serverFrame($0, matches: frame, owner: pid) }
 }
 
 func hitElement(at point: CGPoint) -> AXUIElement? {
@@ -67,6 +78,12 @@ enum DockDestination {
     case application(String), restore(AXUIElement?), document(URL), other
 }
 
+struct DockItem {
+    let destination: DockDestination
+    let frame: CGRect
+    let element: AXUIElement
+}
+
 func elementURL(_ element: AXUIElement) -> URL? {
     let value = attribute(element, kAXURLAttribute)
     if let url = value as? URL { return url }
@@ -74,30 +91,50 @@ func elementURL(_ element: AXUIElement) -> URL? {
     return nil
 }
 
-func dockDestination(_ hit: AXUIElement) -> DockDestination? {
-    guard let pid = processID(of: hit),
-          NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.dock" else { return nil }
-    var current: AXUIElement? = hit
+private func dockItem(_ hit: AXUIElement, pid: pid_t) -> (AXUIElement, DockDestination)? {
+    var node: AXUIElement? = hit
     for _ in 0..<6 {
-        guard let node = current else { break }
-        switch attribute(node, kAXSubroleAttribute) as? String {
+        guard let item = node, processID(of: item) == pid else { break }
+        AXUIElementSetMessagingTimeout(item, 0.025)
+        switch attribute(item, kAXSubroleAttribute) as? String {
         case kAXMinimizedWindowDockItemSubrole:
-            // Some Dock items expose a direct AX relationship. Tile titles are not unique.
-            var linked = attribute(node, kAXLinkedUIElementsAttribute) as? [AXUIElement] ?? []
-            if let window = elementAttribute(node, kAXWindowAttribute) { linked.append(window) }
+            var linked = attribute(item, kAXLinkedUIElementsAttribute) as? [AXUIElement] ?? []
+            if let window = elementAttribute(item, kAXWindowAttribute) { linked.append(window) }
             let windows = Set(linked.filter {
                 processID(of: $0) != pid && attribute($0, kAXRoleAttribute) as? String == kAXWindowRole
             })
-            return .restore(windows.count == 1 ? windows.first : nil)
+            return (item, .restore(windows.count == 1 ? windows.first : nil))
         case kAXApplicationDockItemSubrole:
-            if let url = elementURL(node), let bundle = Bundle(url: url)?.bundleIdentifier { return .application(bundle) }
+            if let url = elementURL(item), let id = Bundle(url: url)?.bundleIdentifier { return (item, .application(id)) }
         case kAXDocumentDockItemSubrole, kAXURLDockItemSubrole, kAXFolderDockItemSubrole:
-            if let url = elementURL(node) { return .document(url) }
+            if let url = elementURL(item) { return (item, .document(url)) }
         default: break
         }
-        current = elementAttribute(node, kAXParentAttribute)
+        node = elementAttribute(item, kAXParentAttribute)
     }
-    return .other
+    return nil
+}
+
+/// Capture the actual native control before the Dock hides or changes Spaces.
+func dockItemAtPress(_ point: CGPoint, dockPID: pid_t, eventPID: pid_t) -> DockItem? {
+    let scope: AXUIElement
+    if eventPID == dockPID {
+        scope = AXUIElementCreateApplication(dockPID)
+        AXUIElementSetMessagingTimeout(scope, 0.025)
+    } else {
+        // A session event tap can report no target yet. Respect other applications above the Dock.
+        scope = AXUIElementCreateSystemWide()
+    }
+    var hit: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(scope, Float(point.x), Float(point.y), &hit) == .success,
+          let hit, let (element, target) = dockItem(hit, pid: dockPID),
+          let frame = windowFrame(element), frame.contains(point) else { return nil }
+    return DockItem(destination: target, frame: frame, element: element)
+}
+
+func dockDestination(_ hit: AXUIElement) -> DockDestination? {
+    guard let pid = processID(of: hit), NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.dock" else { return nil }
+    return dockItem(hit, pid: pid)?.1 ?? .other
 }
 
 func processID(of element: AXUIElement) -> pid_t? {
@@ -200,7 +237,9 @@ final class WindowMover {
         if history.count > 12 { history.removeFirst() }
     }
 
+    func yieldRecallFocus() { transfers.yieldFocus() }
     func interruptRecalls() { transfers.interrupt() }
+    func interruptRecall(of window: AXUIElement) { transfers.interrupt(window) }
 
     func recall(_ window: AXUIElement, to screen: NSScreen, frame: CGRect? = nil, recording: Bool = true) -> Bool {
         let accepted = transfers.start(window, on: screen, frame: frame) { [weak self] original in

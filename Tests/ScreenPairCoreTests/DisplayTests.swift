@@ -73,4 +73,16 @@ final class DisplayTests: XCTestCase {
         gesture.track(CGPoint(x: 30, y: 0))
         XCTAssertFalse(gesture.qualifies(at: .zero, modified: false))
     }
+
+    func testControlBoundsDistinguishMovementInsideATileFromDraggingOutOfIt() {
+        let tile = CGRect(x: 1450, y: 1024, width: 42, height: 46)
+        let down = CGPoint(x: 1471, y: 1047), up = CGPoint(x: 1479, y: 1047)
+        var gesture = ClickGesture(at: down)
+        XCTAssertFalse(gesture.qualifies(at: up, modified: false))
+        gesture.track(up, controlFrame: tile)
+        XCTAssertTrue(gesture.qualifies(at: up, modified: false, controlFrame: tile))
+        XCTAssertFalse(gesture.qualifies(at: up, modified: true, controlFrame: tile))
+        gesture.track(CGPoint(x: tile.maxX + 2, y: up.y), controlFrame: tile)
+        XCTAssertFalse(gesture.qualifies(at: down, modified: false, controlFrame: tile))
+    }
 }

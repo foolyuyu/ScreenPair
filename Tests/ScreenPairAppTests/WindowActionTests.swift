@@ -63,7 +63,7 @@ final class WindowActionTests: XCTestCase {
         XCTAssertNil(actions.recipient(for: focus, bundle: "app", front: 11, focused: true, at: 2.3))
         actions.prune(at: 16)
         let late = WindowActions.Result(pid: 12, element: window, kind: .created)
-        XCTAssertEqual(actions.recipient(for: late, bundle: "app", front: 12, focused: false, at: 20)?.sourceDisplay, 1)
+        XCTAssertNil(actions.recipient(for: late, bundle: "app", front: 12, focused: false, at: 20))
         XCTAssertNil(actions.recipient(for: late, bundle: "app", front: 11, focused: false, at: 20))
         actions.newInput(at: 21)
         actions.prune(at: 21)

@@ -7,6 +7,8 @@ final class WindowEvents {
     private(set) var minimized = Set<AXUIElement>()
     var received: ((pid_t, AXUIElement, String) -> Void)?
 
+    func watches(_ pid: pid_t) -> Bool { observers[pid] != nil }
+
     func watch(_ pid: pid_t) {
         guard pid != getpid(), observers[pid] == nil else { return }
         var observer: AXObserver?

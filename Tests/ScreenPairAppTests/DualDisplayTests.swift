@@ -10,8 +10,8 @@ final class DualDisplayTests: XCTestCase {
         let windows: [FixtureWindow]
     }
 
-    @MainActor private func startFixture(dockTile: Bool = false, requiresTwo: Bool = true) async throws -> Fixture {
-        guard let program = ProcessInfo.processInfo.environment["SCREENPAIR_FIXTURE"] else {
+    @MainActor private func startFixture(dockTile: Bool = false, requiresTwo: Bool = true, fullscreenWindow: Bool = false, sameScreen: Bool = false, programKey: String = "SCREENPAIR_FIXTURE") async throws -> Fixture {
+        guard let program = ProcessInfo.processInfo.environment[programKey] else {
             throw XCTSkip("Run scripts/test-displays.sh to enable the native fixture")
         }
         if (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true {
@@ -23,12 +23,25 @@ final class DualDisplayTests: XCTestCase {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: program)
         process.arguments = [metadata.path]
-        if dockTile { process.environment = ProcessInfo.processInfo.environment.merging(["SCREENPAIR_DOCK_TILE": "1"]) { _, b in b } }
+        var environment = ProcessInfo.processInfo.environment
+        if dockTile { environment["SCREENPAIR_DOCK_TILE"] = "1" }
+        if fullscreenWindow { environment["SCREENPAIR_FIXTURE_FULLSCREEN_WINDOW"] = "1" }
+        if sameScreen { environment["SCREENPAIR_FIXTURE_SAME_SCREEN"] = "1" }
+        process.environment = environment
         try process.run()
         do {
             for _ in 0..<70 {
                 if let contents = try? Data(contentsOf: metadata) {
-                    return Fixture(process: process, windows: try JSONDecoder().decode([FixtureWindow].self, from: contents))
+                    let windows = try JSONDecoder().decode([FixtureWindow].self, from: contents)
+                    if AXIsProcessTrusted() {
+                        let app = applicationElement(process.processIdentifier)
+                        let _: Bool = try await waitFor("the fixture has published all its AX windows") {
+                            let elements = attribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+                            let names = Set(elements.compactMap { attribute($0, kAXTitleAttribute) as? String })
+                            return windows.indices.allSatisfy { names.contains("ScreenPair test \($0)") } ? true : nil
+                        }
+                    }
+                    return Fixture(process: process, windows: windows)
                 }
                 try await Task.sleep(nanoseconds: 100_000_000)
             }
@@ -107,6 +120,26 @@ final class DualDisplayTests: XCTestCase {
         XCTAssertFalse(mover.canUndo)
     }
 
+    @MainActor func testVisibleSiblingCannotStandInForTheRecalledWindow() async throws {
+        guard AXIsProcessTrusted() else { throw XCTSkip("Accessibility permission required") }
+        let fixture = try await startFixture(dockTile: true, requiresTwo: false, sameScreen: true)
+        defer { fixture.process.terminate() }
+        let pid = fixture.process.processIdentifier
+        let app = applicationElement(pid)
+        let selected = try XCTUnwrap(namedWindow("ScreenPair test 0", in: app))
+        let sibling = try XCTUnwrap(namedWindow("ScreenPair test 1", in: app))
+        let frame = try XCTUnwrap(windowFrame(selected))
+        let id = try XCTUnwrap(serverWindowID(for: frame, pid: pid))
+        XCTAssertEqual(id, fixture.windows[0].window)
+        XCTAssertTrue(place(sibling, at: frame, panels: true))
+        XCTAssertEqual(AXUIElementSetAttributeValue(selected, kAXMinimizedAttribute as CFString, kCFBooleanTrue), .success)
+        let _: Bool = try await waitFor("the selected surface is hidden while its sibling is visible at the same position") {
+            guard windowIsOnScreen(sibling, pid: pid, id: fixture.windows[1].window),
+                  near(windowFrame(sibling) ?? .null, frame), !windowIsOnScreen(selected, pid: pid, id: id) else { return nil }
+            return true
+        }
+    }
+
     @MainActor func testExplicitDockRecallKeepsNativeFullScreenAcrossDisplaysAndUndo() async throws {
         _ = NSApplication.shared
         guard ProcessInfo.processInfo.environment["SCREENPAIR_TEST_FULLSCREEN"] == "1",
@@ -114,7 +147,7 @@ final class DualDisplayTests: XCTestCase {
             throw XCTSkip("Opt in to switching the native fixture's full-screen Space")
         }
         let previous = NSWorkspace.shared.frontmostApplication
-        let fixture = try await startFixture(dockTile: true)
+        let fixture = try await startFixture(dockTile: true, fullscreenWindow: true)
         defer {
             fixture.process.terminate()
             if let previous, !previous.isTerminated { _ = previous.activate() }
@@ -140,6 +173,10 @@ final class DualDisplayTests: XCTestCase {
         XCTAssertTrue(full(on: source))
         XCTAssertFalse(mover.canUndo)
         XCTAssertTrue(mover.recall(window, to: target))
+        // The transfer is already committed to this window. A subsequent unrelated click
+        // must not send it back into its original full-screen Space.
+        let following = WindowFollowing(mover: mover, excluded: { _ in true })
+        following.newInput(at: ProcessInfo.processInfo.systemUptime)
         let _: Bool = try await waitFor("full screen on destination") { full(on: target) && mover.canUndo ? true : nil }
         mover.undo()
         let _: Bool = try await waitFor("full screen on original display") { full(on: source) ? true : nil }
@@ -395,14 +432,17 @@ extension DualDisplayTests {
         let trigger = try XCTUnwrap(descendant(main, depth: 4) { attribute($0, kAXTitleAttribute) as? String == "Run test shortcut" })
         var pointer = fixture.windows[0].display
         let target = CGDisplayBounds(pointer)
-        let monitor = WindowFollowing(mover: WindowMover(), excluded: { $0 != owner.bundleIdentifier },
+        let mover = WindowMover()
+        var placed = Set<AXUIElement>()
+        mover.didPlace = { placed.insert($0) }
+        let monitor = WindowFollowing(mover: mover, excluded: { $0 != owner.bundleIdentifier },
                                       interaction: InteractionDisplay { self.center(of: pointer) })
         monitor.setMonitoring(true, applications: [owner])
         defer { monitor.setMonitoring(false) }
         // Only the fixture's own AppKit menu receives the key equivalent.
         XCTAssertEqual(AXUIElementPerformAction(trigger, kAXPressAction as CFString), .success)
         let panel: AXUIElement = try await waitFor("keyboard-created panel on the pointer display") {
-            guard let window = namedWindow("ScreenPair fixture panel", in: app),
+            guard let window = namedWindow("ScreenPair fixture panel", in: app), placed.contains(window),
                   let frame = windowFrame(window), target.contains(frame) else { return nil }
             return window
         }
@@ -477,9 +517,10 @@ extension DualDisplayTests {
             pointerDisplay = fixtures[i].windows[1 - i].display
             XCTAssertEqual(AXUIElementPerformAction(controls[i], kAXPressAction as CFString), .success)
             let app = applicationElement(fixtures[i].process.processIdentifier)
-            let _: Bool = try await waitFor("delayed panel on the current pointer display") {
+            let clickedDisplay = fixtures[i].windows[i].display
+            let _: Bool = try await waitFor("delayed panel on its originating click's display") {
                 guard let panel = namedWindow("ScreenPair fixture panel", in: app), placed.contains(panel),
-                      let frame = windowFrame(panel), CGDisplayBounds(pointerDisplay).contains(frame) else { return nil }
+                      let frame = windowFrame(panel), CGDisplayBounds(clickedDisplay).contains(frame) else { return nil }
                 return true
             }
         }
@@ -487,5 +528,71 @@ extension DualDisplayTests {
             XCTAssertFalse(placed.contains(window))
             XCTAssertTrue(near(try XCTUnwrap(windowFrame(window)), frame))
         }
+    }
+
+    @MainActor func testKeyboardCommandKeepsItsScreenWhileAMenuResultIsDelayed() async throws {
+        guard AXIsProcessTrusted() else { throw XCTSkip("Accessibility permission required") }
+        let fixture = try await startFixture(dockTile: true)
+        defer { fixture.process.terminate() }
+        let pid = fixture.process.processIdentifier
+        let owner = try XCTUnwrap(NSRunningApplication(processIdentifier: pid))
+        let app = applicationElement(pid)
+        let main = try XCTUnwrap(namedWindow("ScreenPair test 0", in: app))
+        let trigger = try XCTUnwrap(descendant(main, depth: 4) { attribute($0, kAXTitleAttribute) as? String == "Run test shortcut" })
+        let target = fixture.windows[0].display
+        var pointer = target
+        let mover = WindowMover()
+        var placed = Set<AXUIElement>()
+        mover.didPlace = { placed.insert($0) }
+        let following = WindowFollowing(mover: mover, excluded: { $0 != owner.bundleIdentifier },
+                                        interaction: InteractionDisplay { self.center(of: pointer) })
+        following.setMonitoring(true, applications: [owner])
+        defer { following.setMonitoring(false) }
+        following.command(in: pid, on: target, at: ProcessInfo.processInfo.systemUptime)
+        pointer = fixture.windows[1].display
+        XCTAssertEqual(AXUIElementPerformAction(trigger, kAXPressAction as CFString), .success)
+        let _: Bool = try await waitFor("window stays with the keyboard command after the pointer crosses displays") {
+            guard let panel = namedWindow("ScreenPair fixture panel", in: app), placed.contains(panel),
+                  let frame = windowFrame(panel), CGDisplayBounds(target).contains(frame) else { return nil }
+            return true
+        }
+        XCTAssertFalse(placed.contains(main))
+    }
+
+    @MainActor func testNewDialogFromAnUnobservedHelperFollowsItsSourceClick() async throws {
+        guard AXIsProcessTrusted() else { throw XCTSkip("Accessibility permission required") }
+        let fixture = try await startFixture(dockTile: true)
+        defer { fixture.process.terminate() }
+        let helper = try await startFixture(programKey: "SCREENPAIR_DIALOG_FIXTURE")
+        defer { helper.process.terminate() }
+        let owner = try XCTUnwrap(NSRunningApplication(processIdentifier: fixture.process.processIdentifier))
+        let helperOwner = try XCTUnwrap(NSRunningApplication(processIdentifier: helper.process.processIdentifier))
+        let allowed = Set([owner.bundleIdentifier, helperOwner.bundleIdentifier].compactMap { $0 })
+        let host = applicationElement(helperOwner.processIdentifier), origin = helper.windows[0].display
+        let destination = helper.windows[1].display
+        let ordinary = try XCTUnwrap(namedWindow("ScreenPair test 1", in: host))
+        let ordinaryFrame = try XCTUnwrap(windowFrame(ordinary))
+        let button = try XCTUnwrap(descendant(ordinary, depth: 4) { attribute($0, kAXTitleAttribute) as? String == "Open helper dialog" })
+        XCTAssertEqual(AXUIElementPerformAction(button, kAXPressAction as CFString), .success)
+        let existing = try await waitFor("pre-existing helper dialog") { namedWindow("ScreenPair test dialog 1", in: host) }
+        let existingFrame = try XCTUnwrap(windowFrame(existing))
+        XCTAssertTrue(CGDisplayBounds(origin).contains(existingFrame))
+        var pointer = destination
+        let following = WindowFollowing(mover: WindowMover(), excluded: { !allowed.contains($0) },
+                                        interaction: InteractionDisplay { self.center(of: pointer) })
+        following.setMonitoring(true, applications: [owner])
+        defer { following.setMonitoring(false) }
+        let source = try XCTUnwrap(namedWindow("ScreenPair test 0", in: applicationElement(owner.processIdentifier)))
+        _ = following.begin(click(on: destination, pid: owner.processIdentifier), hit: source)
+        following.finishClick()
+        pointer = origin
+        XCTAssertEqual(AXUIElementPerformAction(button, kAXPressAction as CFString), .success)
+        let _: Bool = try await waitFor("new helper dialog visible on the click display") {
+            guard let dialog = namedWindow("ScreenPair test dialog 2", in: host), let f = windowFrame(dialog),
+                  CGDisplayBounds(destination).contains(f), windowIsOnScreen(dialog, pid: helperOwner.processIdentifier) else { return nil }
+            return true
+        }
+        XCTAssertTrue(near(try XCTUnwrap(windowFrame(existing)), existingFrame))
+        XCTAssertTrue(near(try XCTUnwrap(windowFrame(ordinary)), ordinaryFrame))
     }
 }
