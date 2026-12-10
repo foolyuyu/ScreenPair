@@ -182,33 +182,6 @@ final class DualDisplayTests: XCTestCase {
         let _: Bool = try await waitFor("full screen on original display") { full(on: source) ? true : nil }
     }
 
-    @MainActor func testWindowCaptureOnEachPhysicalDisplay() async throws {
-        guard ProcessInfo.processInfo.environment["SCREENPAIR_FIXTURE"] != nil, CGPreflightScreenCaptureAccess() else {
-            throw XCTSkip("Opt-in test requires screen recording permission")
-        }
-        let fixture = try await startFixture()
-        defer { fixture.process.terminate() }
-        XCTAssertEqual(Set(fixture.windows.map(\.display)), Set(DisplayTopology.screens.map(displayID)))
-        for (index, item) in fixture.windows.enumerated() {
-            let rows = try XCTUnwrap(CGWindowListCopyWindowInfo(.optionIncludingWindow, item.window) as? [[String: Any]])
-            let bounds = try XCTUnwrap(rows.first?[kCGWindowBounds as String] as? NSDictionary)
-            let global = try XCTUnwrap(CGRect(dictionaryRepresentation: bounds))
-            let display = CGDisplayBounds(item.display)
-            let local = global.offsetBy(dx: -display.minX, dy: -display.minY)
-            let image = try await capture(Target(id: item.display, area: local, window: item.window))
-            let screen = try XCTUnwrap(NSScreen.screens.first { displayID($0) == item.display })
-            XCTAssertEqual(image.width, Int((local.width * screen.backingScaleFactor).rounded()))
-            XCTAssertEqual(image.height, Int((local.height * screen.backingScaleFactor).rounded()))
-            let bitmap = NSBitmapImageRep(cgImage: image)
-            let sample = try XCTUnwrap(bitmap.colorAt(x: image.width * 4 / 5, y: image.height / 2)?.usingColorSpace(.deviceRGB))
-            XCTAssertGreaterThan(sample.alphaComponent, 0.8)
-            let components = [sample.redComponent, sample.greenComponent, sample.blueComponent]
-            let dominant = index % components.count
-            for channel in components.indices where channel != dominant {
-                XCTAssertGreaterThan(components[dominant], components[channel] + 0.2)
-            }
-        }
-    }
 }
 
 extension DualDisplayTests {

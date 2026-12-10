@@ -21,7 +21,6 @@ if CommandLine.arguments.contains("--diagnose") {
     print("Displays: \(NSScreen.screens.count)")
     print("Desktop: \(DisplayTopology.read().isExtended ? "extended" : "system defaults")")
     print("Accessibility: \(AXIsProcessTrusted() ? "granted" : "not granted")")
-    print("Screen recording preflight: \(CGPreflightScreenCaptureAccess() ? "granted" : "not granted")")
     exit(0)
 }
 

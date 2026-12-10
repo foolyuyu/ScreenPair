@@ -54,20 +54,19 @@ final class UpdateTests: XCTestCase {
         let menu = NSMenu(), controller = AppController()
         controller.menuNeedsUpdate(menu)
         let entries = menu.items.filter { !$0.isSeparatorItem && !$0.isSectionHeader }
-        XCTAssertEqual(entries.map(\.title), ["窗口", "截图", "设置", "检查更新…", "退出 ScreenPair"])
+        XCTAssertEqual(entries.map(\.title), ["窗口", "设置", "检查更新…", "退出 ScreenPair"])
         let windows = try XCTUnwrap(entries[0].submenu).items.filter { !$0.isSeparatorItem }.map(\.title)
         XCTAssertEqual(Array(windows.dropLast()), ["移到操作屏", "撤销上次移动"])
         XCTAssertTrue(["暂停窗口跟随", "恢复窗口跟随"].contains(windows.last ?? ""))
-        XCTAssertEqual(entries[1].submenu?.items.map(\.title), ["截取整个操作屏", "截取选区或窗口…"])
-        let settings = try XCTUnwrap(entries[2].submenu)
+        let settings = try XCTUnwrap(entries[1].submenu)
         XCTAssertEqual(settings.items.filter { !$0.isSeparatorItem }.map(\.title),
-                       ["窗口跟随规则", "排除应用", "通知跟随指针", "截图快捷键", "外接屏亮度", "权限", "登录时打开"])
+                       ["窗口跟随规则", "排除应用", "通知跟随指针", "截图缩略图跟随指针", "外接屏亮度", "权限", "登录时打开"])
         let brightness = try XCTUnwrap(settings.item(withTitle: "外接屏亮度")?.submenu)
         XCTAssertEqual(brightness.items.map(\.title), [BrightnessFeature.supported ? "设置映射…" : "需要 Apple Silicon"])
         XCTAssertEqual(brightness.items.first?.isEnabled, BrightnessFeature.supported)
         XCTAssertEqual(settings.item(withTitle: "窗口跟随规则")?.submenu?.items.count, 5)
-        XCTAssertNotNil(settings.item(withTitle: "权限")?.submenu?.item(withTitle: "验证截屏权限"))
-        XCTAssertTrue(entries[3].isEnabled)
+        XCTAssertEqual(settings.item(withTitle: "权限")?.submenu?.items.count, 1)
+        XCTAssertTrue(entries[2].isEnabled)
     }
 
     @MainActor func testUpdateMenuShowsItsResultOnTheInitiatingScreen() async throws {
