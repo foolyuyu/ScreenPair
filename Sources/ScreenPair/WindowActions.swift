@@ -60,6 +60,8 @@ final class WindowActions {
         var released: TimeInterval?
         var activated: pid_t?
         var superseded = false
+        var keyboardCommand = false
+        var soleWindowAtPress: AXUIElement?
         var delivered = Set<AXUIElement>()
         init(_ route: Route, display: CGDirectDisplayID, started: TimeInterval) {
             self.route = route
@@ -87,8 +89,7 @@ final class WindowActions {
     }
 
     func prune(at time: TimeInterval) {
-        let latest = current
-        records.removeAll { $0 !== latest && time - ($0.released ?? $0.started) > 12 }
+        records.removeAll { time - ($0.released ?? $0.started) > 12 }
     }
 
     @discardableResult func arm(_ route: Route, display: CGDirectDisplayID, since start: TimeInterval) -> Action {
@@ -119,10 +120,7 @@ final class WindowActions {
         var best = Evidence.none
         var ambiguous = false
         for action in records.reversed() where action.started <= time {
-            if time - (action.released ?? action.started) > 12 {
-                guard action === current, action.released != nil, case let .action(source) = action.route,
-                      result.pid == source.pid, front == source.pid, result.kind == .created || result.kind == .sheet else { continue }
-            }
+            guard time - (action.released ?? action.started) <= 12 else { continue }
             let evidence = match(action, result: result, bundle: bundle, front: front, focused: focused, at: time)
             if evidence.rawValue > best.rawValue {
                 best = evidence
@@ -160,10 +158,10 @@ final class WindowActions {
             if source.pid == result.pid { return .owner }
             return age <= 2 ? .activation : .none
         case .application(let id):
-            guard latest || result.kind == .created, action.released != nil, bundle == id,
+            guard latest, action.released != nil, bundle == id,
                   action.delivered.isEmpty || action.delivered.contains(result.element),
                   focused || result.kind == .restored || result.kind == .created else { return .none }
-            return latest ? .destination : .owner
+            return .destination
         case .restore(let minimized, let exact):
             if let exact, exact != result.element { return .none }
             let known = exact != nil || minimized.contains(result.element)

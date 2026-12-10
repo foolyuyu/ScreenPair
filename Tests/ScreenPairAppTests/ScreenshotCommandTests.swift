@@ -53,7 +53,7 @@ import XCTest
 
     private func checkCommands(live: Bool) async throws {
         _ = NSApplication.shared
-        let screens = Array(DisplayTopology.screens.prefix(2))
+        let screens = DisplayTopology.screens
         guard !screens.isEmpty else { throw XCTSkip("No WindowServer display") }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -281,9 +281,10 @@ extension ScreenshotCommandTests {
         access.recordCapture(true, preflight: true)
         let a = DisplayTopology.Output(id: 1, frame: CGRect(x: 0, y: 0, width: 800, height: 600), scale: 2, available: true, mirrorOf: 0)
         let b = DisplayTopology.Output(id: 2, frame: a.frame.offsetBy(dx: 800, dy: 0), scale: 1, available: true, mirrorOf: 0)
-        for outputs in [[a, b], [a], [a, b], [b]] {
+        let c = DisplayTopology.Output(id: 3, frame: b.frame.offsetBy(dx: 800, dy: 0), scale: 1, available: true, mirrorOf: 0)
+        for outputs in [[a, b], [a, b, c], [b, c], [c], [a, c], [a]] {
             try keys.select(access.shortcutMode(.standard, on: DisplayTopology(outputs)))
-            XCTAssertEqual(filterIDs().subtracting(before).count, outputs.count == 2 ? 1 : 0)
+            XCTAssertEqual(filterIDs().subtracting(before).count, outputs.count > 1 ? 1 : 0)
         }
     }
 

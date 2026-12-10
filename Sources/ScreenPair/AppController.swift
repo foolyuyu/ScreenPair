@@ -8,14 +8,16 @@ import ServiceManagement
     private let finder = WindowMover()
     private lazy var following = WindowFollowing(mover: finder, excluded: isExcluded, interaction: interaction)
     private lazy var layout = LayoutRestore(excluded: isExcluded)
-    private let interaction = InteractionDisplay()
+    private let interaction: InteractionDisplay
     private lazy var banners = NotificationBanners { [weak self] in
         self?.interaction.screen.map(displayID)
     }
     private let screenshots = Screenshots()
     private let shortcuts = ScreenshotShortcuts()
     private let menu = NSMenu()
+    private let updates: UpdatePanel
     private var item: NSStatusItem?
+    private var menuDisplay: CGDirectDisplayID?
     private var notice: NSAlert?
     private var lastRegularApp: NSRunningApplication?
     private var access = CaptureAccess()
@@ -27,6 +29,11 @@ import ServiceManagement
     private let statusLog = Logger(subsystem: "io.github.foolyuyu.ScreenPair", category: "status")
     private var sleeping = false
     private var refreshTimer: Timer?
+
+    init(interaction: InteractionDisplay = InteractionDisplay(), updates: UpdatePanel? = nil) {
+        self.interaction = interaction
+        self.updates = updates ?? UpdatePanel()
+    }
 
     private enum Key {
         static let paused = "windowRulesPaused"
@@ -74,8 +81,9 @@ import ServiceManagement
         interaction.completed = { [weak self] click in self?.following.finishClick(at: click.timestamp) }
         interaction.cancelled = { [weak self] click in self?.following.cancelPress(click) }
         interaction.interrupted = { [weak self] in self?.following.cancel() }
+        interaction.keyboardCommand = { [weak self] pid, display, time in self?.following.command(in: pid, on: display, at: time) }
         interaction.frontmostPID = { [weak self] in self?.lastRegularApp?.processIdentifier }
-        interaction.switchedApplication = { [weak self] origin, time in self?.following.switchedApplication(from: origin, at: time) }
+        interaction.switchedApplication = { [weak self] origin, time, display in self?.following.switchedApplication(from: origin, at: time, on: display) }
         screenshots.preview.willOpen = { [weak self] url, reveal, display in
             if let target = OpenTarget.forURL(url, reveal: reveal) { self?.following.opening(target, on: display) }
         }
@@ -100,6 +108,8 @@ import ServiceManagement
         refreshTimer = timer
         if CommandLine.arguments.contains("--verify-capture"), let screen = interaction.screen {
             verifyCapture(on: displayID(screen), showResult: false)
+        } else if CommandLine.arguments.contains("--update-rolled-back") {
+            alert("已恢复上一版本", "新版未能启动，可以稍后再次检查更新。")
         } else if !prefs.bool(forKey: "hasOpenedMenu") {
             prefs.set(true, forKey: "hasOpenedMenu")
             DispatchQueue.main.async { barItem.button?.performClick(nil) }
@@ -112,6 +122,7 @@ import ServiceManagement
         if updated != desktop {
             let wasExtended = desktop.isExtended
             desktop = updated
+            updates.position()
             dismissNotice()
             if wasExtended && !desktop.isExtended { interaction.stop() }
             interaction.topologyChanged()
@@ -123,7 +134,7 @@ import ServiceManagement
         following.followAppSwitch = prefs.bool(forKey: Key.appSwitch)
         if desktop.isExtended {
             if let lastTrust, lastTrust != trusted { interaction.stop() }
-            interaction.start(watchingSwitcher: windowsOn && following.followAppSwitch)
+            interaction.start(watchingSwitcher: windowsOn && following.followAppSwitch, watchingCommands: windowsOn && prefs.bool(forKey: Key.within))
         }
         lastTrust = trusted
         banners.update(enabled: trusted && !sleeping && prefs.bool(forKey: Key.banners), topology: desktop)
@@ -159,24 +170,56 @@ import ServiceManagement
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        updates.dismiss()
         banners.stop()
         interaction.stop()
         following.setMonitoring(false)
     }
 
+    // Capture the display once for this menu, including choices later made with the keyboard.
+    func menuWillOpen(_ menu: NSMenu) { menuDisplay = interaction.screen.map(displayID) }
+
+    private var menuScreen: NSScreen? { menuDisplay.flatMap(screenWithID) ?? interaction.screen }
+
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let destination = interaction.screen?.localizedName ?? "等待显示器"
-        add(desktop.isExtended ? "扩展桌面 · 指针所在屏 \(destination)" : "单屏或镜像 · 使用系统默认操作", nil, to: menu)
-        if !AXIsProcessTrusted() { add("允许移动窗口…", #selector(requestAccessibility), to: menu) }
-        add("暂停窗口跟随和布局恢复", #selector(toggleRule(_:)), to: menu, key: Key.paused, checked: prefs.bool(forKey: Key.paused))
-        let rules = submenu("窗口规则", in: menu)
-        for (key, title) in [(Key.dock, "程序坞打开或还原窗口时跟随指针"), (Key.within, "新窗口和对话框出现在指针所在屏"),
-                             (Key.appSwitch, "⌘Tab 切换时将选中的窗口移到指针屏"),
-                             (Key.finder, "访达双击文件时跟随到打开它的应用"), (Key.restore, "接回显示器时恢复两块屏的布局")] {
+        menu.addItem(.sectionHeader(title: desktop.isExtended ? "操作屏 · \(destination)" : "单屏或镜像 · 系统默认"))
+        let trusted = AXIsProcessTrusted()
+        let windows = submenu("窗口", in: menu)
+        add("移到操作屏", #selector(summon), to: windows).isEnabled = trusted
+        if desktop.isExtended {
+            let displays = submenu("移到指定屏幕", in: windows)
+            for screen in DisplayTopology.screens {
+                add(screen.localizedName, #selector(sendToDisplay(_:)), to: displays,
+                    key: String(displayID(screen))).isEnabled = trusted
+            }
+        }
+        add("撤销上次移动", #selector(undo), to: windows).isEnabled = finder.canUndo
+        windows.addItem(.separator())
+        add(prefs.bool(forKey: Key.paused) ? "恢复窗口跟随" : "暂停窗口跟随",
+            #selector(toggleRule(_:)), to: windows, key: Key.paused)
+
+        let shots = submenu("截图", in: menu)
+        add("截取整个操作屏", #selector(fullShot), to: shots)
+        add("截取选区或窗口…", #selector(areaShot), to: shots)
+        menu.addItem(.separator())
+        let needsPermission = !trusted || !access.available
+        let settings = submenu(needsPermission && desktop.isExtended ? "设置（需要授权）" : "设置", in: menu)
+        addSettings(to: settings, trusted: trusted)
+        add("检查更新…", #selector(checkForUpdates), to: menu)
+        menu.addItem(.separator())
+        add("退出 ScreenPair", #selector(quit), to: menu)
+    }
+
+    private func addSettings(to settings: NSMenu, trusted: Bool) {
+        let rules = submenu("窗口跟随规则", in: settings)
+        for (key, title) in [(Key.dock, "程序坞打开或还原窗口"), (Key.within, "应用新窗口和对话框"),
+                             (Key.appSwitch, "⌘Tab 切换窗口"), (Key.finder, "访达打开文件"),
+                             (Key.restore, "重连显示器时恢复布局")] {
             add(title, #selector(toggleRule(_:)), to: rules, key: key, checked: prefs.bool(forKey: key))
         }
-        let excluded = submenu("排除应用", in: rules)
+        let excluded = submenu("排除应用", in: settings)
         var apps = exclusions
         for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
             if let id = app.bundleIdentifier { apps[id] = app.localizedName ?? id }
@@ -184,34 +227,25 @@ import ServiceManagement
         for (id, name) in apps.sorted(by: { $0.value.localizedStandardCompare($1.value) == .orderedAscending }) {
             add(name, #selector(toggleApp(_:)), to: excluded, key: id, checked: isExcluded(id))
         }
-        add("将当前窗口移到操作屏", #selector(summon), to: menu).isEnabled = AXIsProcessTrusted()
-        if desktop.isExtended {
-            let displays = submenu("将当前窗口送到…", in: menu)
-            for screen in DisplayTopology.screens {
-                add(screen.localizedName, #selector(sendToDisplay(_:)), to: displays,
-                    key: String(displayID(screen))).isEnabled = AXIsProcessTrusted()
-            }
-        }
-        add("撤销上一次跨屏移动", #selector(undo), to: menu).isEnabled = finder.canUndo
-        menu.addItem(.separator())
-        add("新通知显示在操作屏", #selector(toggleRule(_:)), to: menu, key: Key.banners, checked: prefs.bool(forKey: Key.banners))
-        add("截取操作屏", #selector(fullShot), to: menu)
-        add("在操作屏框选或选窗口…", #selector(areaShot), to: menu)
-        let keys = submenu("截图快捷键", in: menu)
-        let active = shortcuts.mode == .off ? "快捷键已释放 · " + access.status : "当前已启用 " + shortcuts.mode.title
+        add("通知跟随指针", #selector(toggleRule(_:)), to: settings, key: Key.banners, checked: prefs.bool(forKey: Key.banners))
+        let keys = submenu("截图快捷键", in: settings)
+        let active = shortcuts.mode == .off ? "快捷键已释放" : "当前启用 " + shortcuts.mode.title
         add(active, nil, to: keys)
         for mode in ShortcutMode.allCases {
             add(mode.title, #selector(setKeys(_:)), to: keys, key: mode.rawValue, checked: desiredMode == mode)
         }
         if shortcutIssue != nil { add("查看快捷键状态…", #selector(showShortcutIssue), to: keys) }
-        add(verifyingCapture ? "正在验证截屏权限…" : "验证截屏权限", #selector(checkCapture), to: keys).isEnabled = !verifyingCapture
-        if !access.available {
-            add("打开录屏权限设置…", #selector(openCaptureSettings), to: menu)
-        }
-        menu.addItem(.separator())
-        add("登录时打开", #selector(toggleLogin), to: menu, checked: SMAppService.mainApp.status == .enabled)
-        add("退出 ScreenPair", #selector(quit), to: menu)
+        settings.addItem(.separator())
+        let permissions = submenu("权限", in: settings)
+        if trusted { add("辅助功能已允许", nil, to: permissions) }
+        else { add("允许移动窗口…", #selector(requestAccessibility), to: permissions) }
+        add(access.status, nil, to: permissions)
+        add(verifyingCapture ? "正在验证截屏权限…" : "验证截屏权限", #selector(checkCapture), to: permissions).isEnabled = !verifyingCapture
+        add("打开录屏权限设置…", #selector(openCaptureSettings), to: permissions)
+        add("登录时打开", #selector(toggleLogin), to: settings, checked: SMAppService.mainApp.status == .enabled)
     }
+
+    @objc private func checkForUpdates() { updates.check(on: menuScreen.map(displayID)) }
 
     @discardableResult private func add(_ title: String, _ action: Selector?, to menu: NSMenu,
                                         key: String? = nil, checked: Bool = false) -> NSMenuItem {
@@ -269,7 +303,7 @@ import ServiceManagement
     @objc private func openCaptureSettings() { privacy("Privacy_ScreenCapture") }
 
     @objc private func checkCapture() {
-        if let display = interaction.screen.map(displayID) { verifyCapture(on: display, showResult: true) }
+        if let display = menuScreen.map(displayID) { verifyCapture(on: display, showResult: true) }
     }
 
     private func verifyCapture(on display: CGDirectDisplayID, showResult: Bool) {
@@ -344,7 +378,7 @@ import ServiceManagement
         screensChanged()
     }
     @objc private func summon() {
-        if let screen = interaction.screen { sendWindow(to: screen) }
+        if let screen = menuScreen { sendWindow(to: screen) }
     }
     @objc private func sendToDisplay(_ row: NSMenuItem) {
         guard let value = row.representedObject as? String, let id = UInt32(value),
@@ -360,7 +394,7 @@ import ServiceManagement
     @objc private func fullShot() { menuShot(.full) }
     @objc private func areaShot() { menuShot(.area) }
     private func menuShot(_ command: ScreenshotCommand) {
-        if let id = interaction.screen.map(displayID) { takeShot(command, on: id, at: ProcessInfo.processInfo.systemUptime) }
+        if let id = menuScreen.map(displayID) { takeShot(command, on: id, at: ProcessInfo.processInfo.systemUptime) }
     }
     private func takeShot(_ command: ScreenshotCommand, on display: CGDirectDisplayID, at time: TimeInterval) {
         guard !sleeping else { return }

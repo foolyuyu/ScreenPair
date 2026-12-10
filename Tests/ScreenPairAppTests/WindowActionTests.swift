@@ -9,6 +9,33 @@ final class WindowActionTests: XCTestCase {
         .action(.init(pid: pid, protected: [original], existing: [original], sheets: [], canHandOff: handoff, openTarget: nil))
     }
 
+    func testDockIconCanClaimOnlyTheLatestCompletedClick() {
+        let actions = WindowActions()
+        let icon = actions.arm(.application("example"), display: 2, since: 1)
+        let focus = WindowActions.Result(pid: 21, element: window, kind: .focus)
+        XCTAssertNil(actions.recipient(for: focus, bundle: "example", front: 21, focused: true, at: 1.01))
+        icon.released = 1.1
+        XCTAssertTrue(actions.recipient(for: focus, bundle: "example", front: 21, focused: true, at: 1.2) === icon)
+        actions.newInput(at: 2)
+        XCTAssertNil(actions.recipient(for: focus, bundle: "example", front: 21, focused: true, at: 2.1))
+    }
+
+    func testDockHelpersMustBeInsideTheRunningApplicationBundle() {
+        let root = URL(fileURLWithPath: "/Applications/Example.app", isDirectory: true)
+        let helper = root.appendingPathComponent("Contents/Frameworks/Renderer.app")
+        XCTAssertTrue(DockApplication.contains(helper: helper, in: root))
+        for path in ["/Applications/Example Helper.app", "/Applications/Example.app/Contents-old/Renderer.app",
+                     "/System/Library/Example.app", root.path] {
+            XCTAssertFalse(DockApplication.contains(helper: URL(fileURLWithPath: path), in: root))
+        }
+    }
+
+    func testInvisibleFocusProxyIsIneligibleForDockRecall() {
+        let proxy = CGRect(x: 100, y: 100, width: 1, height: 1)
+        XCTAssertFalse(DockApplication.hasUsableSurface(proxy, subrole: kAXUnknownSubrole))
+        XCTAssertTrue(DockApplication.hasUsableSurface(CGRect(x: 0, y: 40, width: 1260, height: 724), subrole: kAXStandardWindowSubrole))
+    }
+
     func testClickingANotificationCanOpenItsAppWithoutMovingNotificationCenterAsAnAppWindow() {
         let actions = WindowActions()
         let click = actions.arm(source(11), display: 2, since: 1)
@@ -36,7 +63,7 @@ final class WindowActionTests: XCTestCase {
         XCTAssertNil(actions.recipient(for: focus, bundle: "app", front: 11, focused: true, at: 2.3))
         actions.prune(at: 16)
         let late = WindowActions.Result(pid: 12, element: window, kind: .created)
-        XCTAssertEqual(actions.recipient(for: late, bundle: "app", front: 12, focused: false, at: 20)?.sourceDisplay, 1)
+        XCTAssertNil(actions.recipient(for: late, bundle: "app", front: 12, focused: false, at: 20))
         XCTAssertNil(actions.recipient(for: late, bundle: "app", front: 11, focused: false, at: 20))
         actions.newInput(at: 21)
         actions.prune(at: 21)

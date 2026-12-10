@@ -33,7 +33,7 @@ enum BannerCard: Hashable {
 /// The AX window technique follows BannerHither v0.2.0 (see LICENSE).
 struct NotificationBannerAX {
     static let bundleID = "com.apple.notificationcenterui"
-    private var cached: (window: AXUIElement, list: AXUIElement)?
+    private var lastHost: AXUIElement?
     enum Surface {
         case unknown, absent, history
         case stack(AXUIElement, [AXUIElement])
@@ -50,49 +50,71 @@ struct NotificationBannerAX {
 
     mutating func surface(in app: AXUIElement) -> Surface {
         guard let open = Self.historyIsOpen(app) else { return .unknown }
-        if open { cached = nil; return .history }
+        if open { lastHost = nil; return .history }
         guard let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement] else { return .unknown }
-        var waitingForList = false
+        var emptyHost: AXUIElement?
+        var incomplete = false
         for window in windows where attribute(window, kAXSubroleAttribute) as? String == kAXSystemDialogSubrole {
-            // Look only at container roles and structural IDs. Widgets use other windows.
-            guard let children = listChildren(in: window) else {
-                waitingForList = true
+            guard let cards = Self.cards(in: window, kind: Self.kind, children: Self.children) else {
+                incomplete = true
                 continue
             }
-            let cards = children.filter {
-                let role = attribute($0, kAXSubroleAttribute) as? String
-                return role == "AXNotificationCenterBanner" || role == "AXNotificationCenterAlert"
+            if !cards.isEmpty {
+                lastHost = window
+                return .stack(window, cards)
             }
-            return .stack(window, cards)
+            if window == lastHost { emptyHost = window }
         }
-        cached = nil
-        return waitingForList ? .unknown : .absent
+        if incomplete { return .unknown }
+        // Keep the known host through dismissal so its native position can be restored.
+        if let emptyHost { return .stack(emptyHost, []) }
+        lastHost = nil
+        return .absent
     }
 
-    private mutating func listChildren(in window: AXUIElement) -> [AXUIElement]? {
-        if let cached, cached.window == window, let children = attribute(cached.list, kAXChildrenAttribute) as? [AXUIElement] {
-            return children
+    enum NodeKind { case card, container, other }
+
+    private static func kind(of element: AXUIElement) -> NodeKind? {
+        var values: CFArray?
+        let names = [kAXRoleAttribute, kAXSubroleAttribute] as CFArray
+        guard AXUIElementCopyMultipleAttributeValues(element, names, [], &values) == .success,
+              let attrs = values as? [AnyObject], attrs.count == 2, let role = attrs[0] as? String else { return nil }
+        switch attrs[1] as? String {
+        case "AXNotificationCenterBanner", "AXNotificationCenterAlert": return .card
+        default: break
         }
-        guard let list = Self.notificationList(in: window) else { return nil }
-        cached = (window, list)
-        return attribute(list, kAXChildrenAttribute) as? [AXUIElement]
+        switch role {
+        case kAXGroupRole, kAXScrollAreaRole, kAXListRole, kAXSplitGroupRole: return .container
+        default: return .other
+        }
     }
 
-    private static func notificationList(in window: AXUIElement) -> AXUIElement? {
-        var pending = [window]
-        // Bound traversal on unfamiliar OS versions. Never descend into notification cards.
-        for _ in 0..<40 {
-            guard let element = pending.popLast() else { break }
-            if attribute(element, kAXIdentifierAttribute) as? String == "AXNotificationListItems" { return element }
-            let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
-            for child in children.reversed() {
-                switch attribute(child, kAXRoleAttribute) as? String {
-                case kAXGroupRole, kAXScrollAreaRole, kAXListRole: pending.append(child)
-                default: continue
-                }
+    private static func children(of element: AXUIElement) -> [AXUIElement]? {
+        var value: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &value) {
+        case .success: return value as? [AXUIElement]
+        case .noValue, .attributeUnsupported: return []
+        default: return nil
+        }
+    }
+
+    // The same banner roles occur under both a named list and anonymous scroll areas.
+    // Read only the structure. Never descend into a card or accept a partial snapshot.
+    static func cards<Node>(in root: Node, kind: (Node) -> NodeKind?, children: (Node) -> [Node]?) -> [Node]? {
+        guard var remaining = children(root) else { return nil }
+        var cards: [Node] = []
+        for _ in 0..<64 {
+            guard let node = remaining.popLast() else { return cards }
+            switch kind(node) {
+            case .card: cards.append(node)
+            case .container:
+                guard let nested = children(node) else { return nil }
+                remaining.append(contentsOf: nested)
+            case .other: break
+            case nil: return nil
             }
         }
-        return nil
+        return remaining.isEmpty ? cards : nil
     }
 
     static func topRightOrigin(host: CGSize, display: CGRect) -> CGPoint {

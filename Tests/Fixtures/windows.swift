@@ -8,6 +8,18 @@ final class FixtureActions: NSObject {
     var panels: [NSPanel] = []
     init(target: NSScreen) { self.target = target }
     @objc func mark(_ sender: NSButton) { sender.title = "Item marked" }
+    @objc func dialog() {
+        let area = NSScreen.screens[0].visibleFrame
+        let frame = CGRect(x: area.midX - 110, y: area.midY - 55, width: 220, height: 110)
+        let panel = NSPanel(contentRect: frame, styleMask: [.titled, .closable, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.title = "ScreenPair test dialog \(panels.count + 1)"
+        panel.setAccessibilitySubrole(.systemDialog)
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .canJoinAllApplications]
+        panel.hidesOnDeactivate = false
+        panel.setFrame(frame, display: true)
+        panel.orderFrontRegardless()
+        panels.append(panel)
+    }
     @objc func performNewWindowShortcut() {
         guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
                                            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: 0, context: nil,
@@ -21,7 +33,9 @@ final class FixtureActions: NSObject {
                             backing: .buffered, defer: false)
         panel.title = "ScreenPair fixture panel"
         panel.isFloatingPanel = true
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .canJoinAllApplications]
         panel.hidesOnDeactivate = false
+        panel.setFrameOrigin(rect.origin)
         panel.orderBack(nil)
         panels.append(panel)
     }
@@ -35,13 +49,35 @@ root.submenu = commands
 app.mainMenu = menu
 var windows: [NSWindow] = []
 var metadata: [[String: UInt32]] = []
-let pair = NSScreen.screens.count == 1 ? [NSScreen.screens[0], NSScreen.screens[0]] : Array(NSScreen.screens.prefix(2))
-for (index, screen) in pair.enumerated() {
+let screens = NSScreen.screens
+let sameScreen = ProcessInfo.processInfo.environment["SCREENPAIR_FIXTURE_SAME_SCREEN"] == "1"
+let destinations = sameScreen || screens.count == 1 ? [screens[0], screens[0]] : screens
+let colors: [NSColor] = [.systemRed, .systemGreen, .systemBlue]
+for (index, screen) in destinations.enumerated() {
     let frame = screen.visibleFrame
     let rect = CGRect(x: frame.midX - 100 + CGFloat(index * 25), y: frame.midY - 70, width: 200, height: 140)
-    let window = NSWindow(contentRect: rect, styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+    let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+    let fullscreenTestWindow = index == 0 && ProcessInfo.processInfo.environment["SCREENPAIR_FIXTURE_FULLSCREEN_WINDOW"] == "1"
+    var window = NSWindow(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    if fullscreenTestWindow { window.collectionBehavior = [.fullScreenPrimary] }
+    window.setFrameOrigin(rect.origin)
+    window.ignoresMouseEvents = true
+    window.orderBack(nil)
+    if !fullscreenTestWindow, !window.isOnActiveSpace {
+        // An ordinary window cannot join another application's native fullscreen Space.
+        // Use a real nonactivating panel there so the fixture need not take over that desktop.
+        window.close()
+        let panel = NSPanel(contentRect: rect, styleMask: style.union(.nonactivatingPanel), backing: .buffered, defer: false)
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .canJoinAllApplications]
+        panel.ignoresMouseEvents = true
+        panel.setFrameOrigin(rect.origin)
+        panel.orderFrontRegardless()
+        window = panel
+    }
     window.title = "ScreenPair test \(index)"
-    window.backgroundColor = index == 0 ? .systemRed : .systemGreen
+    window.backgroundColor = colors[index % colors.count]
     if index == 0 {
         let button = NSButton(title: "Show test panel", target: actions, action: #selector(FixtureActions.panel))
         button.frame = CGRect(x: 8, y: 4, width: 120, height: 24)
@@ -58,8 +94,11 @@ for (index, screen) in pair.enumerated() {
         shortcut.frame = CGRect(x: 8, y: 98, width: 130, height: 24)
         window.contentView?.addSubview(shortcut)
     }
-    window.ignoresMouseEvents = true
-    window.orderBack(nil)
+    if index == 1 {
+        let button = NSButton(title: "Open helper dialog", target: actions, action: #selector(FixtureActions.dialog))
+        button.frame = CGRect(x: 8, y: 8, width: 150, height: 24)
+        window.contentView?.addSubview(button)
+    }
     windows.append(window)
     let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as! NSNumber).uint32Value
     metadata.append(["display": id, "window": UInt32(window.windowNumber)])

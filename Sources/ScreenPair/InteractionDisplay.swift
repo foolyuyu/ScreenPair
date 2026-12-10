@@ -26,7 +26,7 @@ struct ApplicationSwitchGesture {
     }
 }
 
-/// Click coordinates identify the control that was used. A new result chooses its own display.
+/// The initiating display stays with the action while its UI is being created.
 /// CGEvent coordinates use the same global, upper-left origin as CGDisplayBounds and Accessibility.
 struct DisplayClick {
     let display: CGDirectDisplayID
@@ -36,6 +36,7 @@ struct DisplayClick {
     let button: Int
     let count: Int
     let flags: CGEventFlags
+    var dockItem: DockItem? = nil
 }
 
 final class InteractionDisplay {
@@ -45,7 +46,8 @@ final class InteractionDisplay {
     var cancelled: ((DisplayClick) -> Void)?
     var interrupted: (() -> Void)?
     var frontmostPID: () -> pid_t? = { nil }
-    var switchedApplication: ((pid_t, TimeInterval) -> Void)?
+    var keyboardCommand: ((pid_t, CGDirectDisplayID, TimeInterval) -> Void)?
+    var switchedApplication: ((pid_t, TimeInterval, CGDirectDisplayID) -> Void)?
     private final class Press {
         let click: DisplayClick
         var gesture: ClickGesture
@@ -56,12 +58,14 @@ final class InteractionDisplay {
     private var epoch = 0
     private var desktopSince: TimeInterval = 0
     private let pointer: () -> CGPoint?
+    private var watchesCommands = false
     private var watchesSwitcher = false
     private var switchGesture = ApplicationSwitchGesture()
     private var global: Any?
     private var local: Any?
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
+    private var dock: NSRunningApplication?
 
     init(pointer: @escaping () -> CGPoint? = { CGEvent(source: nil)?.location }) {
         self.pointer = pointer
@@ -81,12 +85,17 @@ final class InteractionDisplay {
         desktopSince = ProcessInfo.processInfo.systemUptime
     }
 
-    func start(watchingSwitcher: Bool = false) {
-        if watchesSwitcher != watchingSwitcher { stop(); watchesSwitcher = watchingSwitcher }
+    func start(watchingSwitcher: Bool = false, watchingCommands: Bool = false) {
+        if watchesSwitcher != watchingSwitcher || watchesCommands != watchingCommands {
+            stop()
+            watchesSwitcher = watchingSwitcher
+            watchesCommands = watchingCommands
+        }
         guard tap == nil && global == nil && local == nil else { return }
         var types: [CGEventType] = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp,
                                     .otherMouseUp, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
-        if watchesSwitcher { types += [.keyDown, .flagsChanged] }
+        if watchesSwitcher || watchesCommands { types.append(.keyDown) }
+        if watchesSwitcher { types.append(.flagsChanged) }
         let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
         // A passive tap also sees tracking loops in the Dock and system menu bar.
         // Use normal AppKit monitors if the OS does not allow the tap.
@@ -112,7 +121,8 @@ final class InteractionDisplay {
         } else {
             var mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp,
                                                 .otherMouseUp, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
-            if watchesSwitcher { mask.formUnion([.keyDown, .flagsChanged]) }
+            if watchesSwitcher || watchesCommands { mask.insert(.keyDown) }
+            if watchesSwitcher { mask.insert(.flagsChanged) }
             global = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] in self?.receive($0) }
             local = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] in self?.receive($0); return $0 }
         }
@@ -134,8 +144,7 @@ final class InteractionDisplay {
         interrupted?()
     }
 
-    // Capture coordinates and the event timestamp in the input callback. Only work that
-    // can block on another application's AX server is deferred to the common run-loop modes.
+    // Capture transient Dock controls in the input callback. Resolve application windows later.
     private func route(deferred: Bool, _ work: @escaping () -> Void) {
         guard deferred else { work(); return }
         let current = epoch
@@ -152,9 +161,24 @@ final class InteractionDisplay {
     func receive(_ type: CGEventType, event: CGEvent, deferred: Bool = false) {
         switch type {
         case .keyDown, .flagsChanged:
+            if type == .keyDown, watchesCommands, event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                let key = Int(event.getIntegerValueField(.keyboardEventKeycode))
+                let shortcut = !event.flags.intersection([.maskCommand, .maskControl]).isEmpty
+                if (shortcut && key != kVK_Tab) || key == kVK_Return || key == kVK_ANSI_KeypadEnter {
+                    let time = Double(event.timestamp) / 1e9
+                    if let screen = screen(at: time, eventPoint: event.location),
+                       let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier {
+                        let display = displayID(screen)
+                        route(deferred: deferred) { [weak self] in self?.keyboardCommand?(pid, display, time) }
+                    }
+                }
+            }
             if watchesSwitcher, let origin = switchGesture.receive(type, event: event, frontmost: frontmostPID) {
                 let time = Double(event.timestamp) / 1e9
-                route(deferred: deferred) { [weak self] in self?.switchedApplication?(origin, time) }
+                if let screen = screen(at: time, eventPoint: event.location) {
+                    let display = displayID(screen)
+                    route(deferred: deferred) { [weak self] in self?.switchedApplication?(origin, time, display) }
+                }
             }
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             let point = event.location
@@ -162,10 +186,18 @@ final class InteractionDisplay {
             if let previous = pending { route(deferred: deferred) { self.cancelled?(previous.click) } }
             pending = nil
             guard let screen = DisplayTopology.screens.first(where: { CGDisplayBounds(displayID($0)).contains(point) }) else { return }
-            let click = DisplayClick(display: displayID(screen), point: point, timestamp: Double(event.timestamp) / 1e9,
+            var click = DisplayClick(display: displayID(screen), point: point, timestamp: Double(event.timestamp) / 1e9,
                                      pid: pid_t(truncatingIfNeeded: event.getIntegerValueField(.eventTargetUnixProcessID)),
                                      button: Int(event.getIntegerValueField(.mouseEventButtonNumber)),
                                      count: Int(event.getIntegerValueField(.mouseEventClickState)), flags: event.flags)
+            if type == .leftMouseDown, click.flags.intersection([.maskControl, .maskCommand, .maskAlternate, .maskShift]).isEmpty {
+                if dock?.isTerminated != false { dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first }
+                let bounds = CGDisplayBounds(click.display)
+                let edge = min(point.x - bounds.minX, bounds.maxX - point.x, bounds.maxY - point.y)
+                if let dockPID = dock?.processIdentifier, click.pid == dockPID || edge <= 150 {
+                    click.dockItem = dockItemAtPress(point, dockPID: dockPID, eventPID: click.pid)
+                }
+            }
             let press = Press(click)
             pending = press
             inputBegan?(click)
@@ -174,14 +206,21 @@ final class InteractionDisplay {
             let point = event.location
             guard let press = pending, !press.gesture.dragged,
                   press.click.button == Int(event.getIntegerValueField(.mouseEventButtonNumber)) else { return }
-            press.gesture.track(point)
+            press.gesture.track(point, controlFrame: press.click.dockItem?.frame)
             if press.gesture.dragged {
                 route(deferred: deferred) { if !press.menu { self.cancelled?(press.click) } }
             }
         case .leftMouseUp, .rightMouseUp, .otherMouseUp:
             guard let p = pending, p.click.button == Int(event.getIntegerValueField(.mouseEventButtonNumber)) else { return }
             pending = nil
-            let qualifies = p.gesture.qualifies(at: event.location, modified: false)
+            let dockItem = p.click.dockItem
+            let modified = dockItem != nil && !event.flags.intersection([.maskControl, .maskCommand, .maskAlternate, .maskShift]).isEmpty
+            let held = Double(event.timestamp) / 1e9 - p.click.timestamp >= NSEvent.doubleClickInterval
+            let showingMenu = held && dockItem.map {
+                attribute($0.element, kAXShownMenuUIElementAttribute) != nil ||
+                    (attribute($0.element, kAXChildrenAttribute) as? [AXUIElement] ?? []).contains { attribute($0, kAXRoleAttribute) as? String == kAXMenuRole }
+            } == true
+            let qualifies = !showingMenu && p.gesture.qualifies(at: event.location, modified: modified, controlFrame: dockItem?.frame)
             route(deferred: deferred) {
                 guard qualifies || p.menu else { self.cancelled?(p.click); return }
                 self.completed?(p.click)
