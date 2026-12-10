@@ -35,8 +35,19 @@ cp Bundle/Info.plist "$app/Contents/Info.plist"
 cp LICENSE "$app/Contents/Resources/LICENSE"
 swift scripts/render-icon.swift "$stage/ScreenPair.iconset"
 iconutil -c icns -o "$app/Contents/Resources/ScreenPair.icns" "$stage/ScreenPair.iconset"
+# Build only the pinned source tree, including when cross-building on Intel.
+m1ddc_tag=v1.3.4
+m1ddc_commit=13d3c78010cf0d6e04cbfd5875cf55c2eaa2d5c7
+git clone --quiet --depth 1 --branch "$m1ddc_tag" https://github.com/waydabber/m1ddc.git "$stage/upstream"
+test "$(git -C "$stage/upstream" rev-parse HEAD)" = "$m1ddc_commit"
+mkdir "$stage/m1ddc" "$app/Contents/Helpers"
+git -C "$stage/upstream" archive "$m1ddc_commit" | tar -xf - -C "$stage/m1ddc"
+make -s -C "$stage/m1ddc" binary CC="xcrun clang -arch arm64 -mmacosx-version-min=14.0"
+cp "$stage/m1ddc/m1ddc" "$app/Contents/Helpers/"
+cp "$stage/m1ddc/LICENSE" "$app/Contents/Resources/m1ddc-LICENSE.txt"
+codesign --force --sign "${identity:--}" --options runtime "$app/Contents/Helpers/m1ddc"
 codesign --force --sign "${identity:--}" --options runtime "$app"
-codesign --verify --strict "$app"
+codesign --verify --strict --deep "$app"
 archive="ScreenPair-$version-$variant.zip"
 ditto -c -k --keepParent --norsrc --noextattr "$app" "$stage/$archive"
 if [[ -n "$identity" && "$identity" != "-" ]]; then

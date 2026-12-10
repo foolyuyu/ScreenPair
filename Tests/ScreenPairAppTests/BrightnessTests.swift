@@ -1,5 +1,5 @@
 import XCTest
-@testable import ScreenPairBrightness
+@testable import ScreenPair
 
 final class BrightnessTests: XCTestCase {
     let curve = BrightnessCurve(maximumHardware: 40, lowWhite: 0.55, highWhite: 0.80)

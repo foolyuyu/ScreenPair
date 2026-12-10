@@ -10,5 +10,4 @@ jobs:
       - run: swift test
       - run: ./scripts/package.sh --universal
       - run: lipo dist/ScreenPair.app/Contents/MacOS/ScreenPair -verify_arch arm64 x86_64
-      - if: runner.arch == 'ARM64'
-        run: ./scripts/package-brightness.sh
+      - run: lipo dist/ScreenPair.app/Contents/Helpers/m1ddc -verify_arch arm64
