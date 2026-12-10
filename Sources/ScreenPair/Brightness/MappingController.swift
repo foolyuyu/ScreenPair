@@ -1,205 +1,114 @@
-import AppKit
+import Foundation
 import OSLog
 
-struct BrightnessStatus: Equatable {
-    let level: Int
-    let detail: String
-    let available: Bool
-    let paused: Bool
-}
-
+/// One worker per display. Key repeats accumulate in the pending level. During a
+/// drag the timer writes the newest endpoint as soon as the previous I/O finishes.
 final class MappingController {
-    private let config: Calibration
-    private let ramp: ColorRamp
-    private let ddc: DDC
-    private let queue = DispatchQueue(label: "ScreenPairBrightness.monitor", qos: .utility)
+    private let state: DisplayMapping
+    private let queue: DispatchQueue
     private let timer: DispatchSourceTimer
-    private let prefs = UserDefaults.standard
     private let changed: (BrightnessStatus) -> Void
-    private let logger = Logger(subsystem: "io.github.foolyuyu.ScreenPairBrightness", category: "mapping")
-    private var level: Int
-    private var paused: Bool
-    private var suspended = false
-    private var currentDisplay: CGDirectDisplayID?
-    private var panelMaximum: Int?
-    private var intent: Int?
-    private var failures = 0
-    private var dial = PhysicalDial()
-    private var appliedWhite: Double?
-    private var lastVerification: TimeInterval = 0
     private var lastStatus: BrightnessStatus?
-    private var stopped = false
-    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    private var endpoint: (BrightnessCurve, Int)?
+    private var previewIssue: ((String) -> Void)?
+    private var failures = 0
+    private let log = Logger(subsystem: "io.github.foolyuyu.ScreenPair", category: "brightness")
 
-    init(config: Calibration, helper: URL, changed: @escaping (BrightnessStatus) -> Void) throws {
-        self.config = config
+    init(state: DisplayMapping, uuid: UUID, changed: @escaping (BrightnessStatus) -> Void) {
+        self.state = state
         self.changed = changed
-        ramp = try ColorRamp(profile: config.profileURL)
-        guard FileManager.default.isExecutableFile(atPath: helper.path) else {
-            throw DimmerError.message("未找到 m1ddc 调光工具")
-        }
-        ddc = DDC(binary: helper, display: config.displayUUID)
-        level = max(0, min(100, prefs.integer(forKey: "level")))
-        paused = prefs.bool(forKey: "paused")
+        queue = DispatchQueue(label: "ScreenPair.brightness." + uuid.uuidString, qos: .userInitiated)
         timer = DispatchSource.makeTimerSource(queue: queue)
         timer.setEventHandler { [weak self] in self?.poll() }
-        timer.schedule(deadline: .now())
+        schedule(0)
         timer.resume()
     }
 
-    func setLevel(_ value: Int) {
+    private func schedule(_ delay: TimeInterval) {
+        timer.schedule(deadline: .now() + delay, leeway: .milliseconds(delay < 1 ? 5 : 150))
+    }
+
+    private func publish() {
+        let status = state.status
+        guard lastStatus != status else { return }
+        lastStatus = status
+        DispatchQueue.main.async { [changed] in changed(status) }
+    }
+
+    private func poll() {
+        do {
+            if let (curve, level) = endpoint {
+                endpoint = nil
+                try state.preview(curve, level: level)
+            }
+            schedule(try state.poll())
+            failures = 0
+        } catch {
+            state.failedPoll()
+            if let previewIssue {
+                DispatchQueue.main.async { previewIssue(error.localizedDescription) }
+            }
+            if failures == 0 { log.error("\(error.localizedDescription, privacy: .public)") }
+            failures = min(5, failures + 1)
+            schedule(pow(2, Double(failures - 1)))
+        }
+        publish()
+    }
+
+    func step(_ direction: BrightnessStep) {
+        queue.async { self.state.step(direction); self.schedule(0) }
+    }
+
+    func environmentChanged(paused: Bool) {
         queue.async {
-            guard !self.paused, !self.suspended else { return }
-            self.intent = max(0, min(100, value))
-            self.failures = 0
-            self.dial.reset()
+            self.state.paused = paused
+            self.state.invalidate()
             self.schedule(0)
         }
     }
 
-    func togglePause() {
+    func begin(issue: @escaping (String) -> Void, completion: @escaping (Result<BrightnessEditorValues, Error>) -> Void) {
         queue.async {
-            self.paused.toggle()
-            self.prefs.set(self.paused, forKey: "paused")
-            if self.paused { self.restoreProfile() }
-            self.forgetConnection()
-            self.schedule(0)
+            self.endpoint = nil
+            let result = Result { try self.state.begin() }
+            self.previewIssue = issue
+            self.publish()
+            DispatchQueue.main.async { completion(result) }
         }
     }
 
-    func desktopChanged(suspended: Bool) {
+    func preview(_ curve: BrightnessCurve, level: Int) {
+        queue.async { self.endpoint = (curve, level); self.schedule(0) }
+    }
+
+    func save(_ curve: BrightnessCurve, name: String, completion: @escaping (Result<Void, Error>) -> Void) {
         queue.async {
-            self.suspended = suspended
-            self.forgetConnection()
-            self.schedule(suspended ? 4 : 0.2)
+            self.endpoint = nil
+            let result = Result { try self.state.save(curve, name: name) }
+            if case .success = result { self.previewIssue = nil }
+            self.publish()
+            self.schedule(0)
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    func cancel() {
+        queue.async {
+            self.endpoint = nil
+            self.previewIssue = nil
+            do { try self.state.cancel() } catch { self.log.error("\(error.localizedDescription, privacy: .public)") }
+            self.publish()
+            self.schedule(0)
         }
     }
 
     func stop() {
         queue.sync {
-            stopped = true
             timer.cancel()
-            restoreProfile()
+            do {
+                try state.cancel()
+                try state.restoreProfile()
+            } catch { log.error("\(error.localizedDescription, privacy: .public)") }
         }
-    }
-
-    private func restoreProfile() {
-        guard let id = currentDisplay, let appliedWhite, id == connectedDisplay(config.displayUUID),
-              selectedProfile(id) == config.profileURL, ramp.matches(id, white: appliedWhite) else { return }
-        try? ramp.apply(to: id, white: ramp.peak)
-    }
-
-    private func forgetConnection() {
-        currentDisplay = nil
-        panelMaximum = nil
-        intent = nil
-        appliedWhite = nil
-        lastVerification = 0
-        failures = 0
-        dial.reset()
-    }
-
-    private func schedule(_ seconds: Double) {
-        if !stopped { timer.schedule(deadline: .now() + seconds, leeway: .milliseconds(seconds < 1 ? 30 : 180)) }
-    }
-
-    private func publish(_ text: String, available: Bool = false, preview: Int? = nil) {
-        let status = BrightnessStatus(level: preview ?? level, detail: text, available: available, paused: paused)
-        guard status != lastStatus else { return }
-        lastStatus = status
-        logger.info("Level \(status.level, privacy: .public), \(text, privacy: .public)")
-        DispatchQueue.main.async { [changed] in changed(status) }
-    }
-
-    private func poll() {
-        guard !stopped else { return }
-        let locked = (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true
-        guard !paused, !suspended, !locked else {
-            forgetConnection()
-            publish(paused ? "已暂停映射" : "等待屏幕唤醒")
-            schedule(5)
-            return
-        }
-        guard let id = connectedDisplay(config.displayUUID) else {
-            forgetConnection()
-            publish("等待连接 " + config.displayName)
-            schedule(4)
-            return
-        }
-        guard selectedProfile(id) == config.profileURL else {
-            forgetConnection()
-            publish("等待选择夜间颜色描述文件")
-            schedule(3)
-            return
-        }
-        if currentDisplay != id {
-            currentDisplay = id
-            panelMaximum = nil
-            appliedWhite = nil
-            dial.reset()
-        }
-        do {
-            if panelMaximum == nil { panelMaximum = try ddc.read("max") }
-            guard let maximum = panelMaximum, config.curve.isValid(for: maximum) else {
-                throw DimmerError.message("校准端点超出了显示器的硬件范围")
-            }
-            let raw = try ddc.read()
-            guard raw <= maximum else { throw DimmerError.message("显示器亮度读数超出量程") }
-            if let intent {
-                try commit(intent, raw: raw, display: id)
-            } else {
-                let expected = config.curve.output(at: level).hardware
-                switch dial.observe(raw, expected: expected, level: level, panelMaximum: maximum, now: now) {
-                case .idle: try commit(level, raw: raw, display: id)
-                case .tracking(let preview):
-                    publish("机身按键调节中", available: true, preview: preview)
-                    failures = 0
-                    schedule(0.22)
-                    return
-                case .apply(let newLevel):
-                    intent = newLevel
-                    try commit(newLevel, raw: raw, display: id)
-                }
-            }
-            failures = 0
-            schedule(1.25)
-        } catch {
-            failures = min(5, failures + 1)
-            if failures >= 3 { intent = nil; dial.reset(); panelMaximum = nil }
-            publish(error.localizedDescription)
-            schedule(min(24, pow(2, Double(failures - 1))))
-        }
-    }
-
-    private func commit(_ value: Int, raw: Int, display: CGDirectDisplayID) throws {
-        guard connectedDisplay(config.displayUUID) == display, selectedProfile(display) == config.profileURL else {
-            throw DimmerError.message("显示器设置已变更")
-        }
-        let output = config.curve.output(at: value)
-        if raw != output.hardware {
-            try ddc.write(output.hardware)
-            // The monitor can acknowledge a write before the backlight register settles.
-            var confirmed = try ddc.read()
-            if confirmed != output.hardware {
-                Thread.sleep(forTimeInterval: 0.09)
-                confirmed = try ddc.read()
-            }
-            guard confirmed == output.hardware else { throw DimmerError.message("等待显示器确认亮度") }
-        }
-        if appliedWhite != output.white || now - lastVerification > 8 {
-            guard connectedDisplay(config.displayUUID) == display, selectedProfile(display) == config.profileURL else {
-                throw DimmerError.message("显示器设置已变更")
-            }
-            if (appliedWhite != nil && appliedWhite != output.white) || !ramp.matches(display, white: output.white) {
-                try ramp.apply(to: display, white: output.white)
-                guard ramp.matches(display, white: output.white) else { throw DimmerError.message("等待外接屏确认软件调光") }
-            }
-            appliedWhite = output.white
-            lastVerification = now
-        }
-        if level != value || prefs.object(forKey: "level") == nil { prefs.set(value, forKey: "level") }
-        level = value
-        intent = nil
-        publish("机身 \(output.hardware) · 白色输出 \(Int((output.white * 100).rounded()))%", available: true)
     }
 }

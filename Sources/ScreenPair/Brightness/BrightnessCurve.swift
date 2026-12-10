@@ -1,12 +1,12 @@
 import Foundation
 
-struct BrightnessCurve: Codable {
+struct BrightnessCurve: Codable, Equatable {
     let maximumHardware: Int
     let lowWhite: Double
     let highWhite: Double
 
     func isValid(for maximum: Int) -> Bool {
-        (1...65535).contains(maximumHardware) && maximumHardware <= maximum &&
+        (0...65535).contains(maximumHardware) && maximumHardware <= maximum &&
             lowWhite.isFinite && highWhite.isFinite && lowWhite > 0 &&
             lowWhite <= highWhite && highWhite <= 1
     }
@@ -18,32 +18,10 @@ struct BrightnessCurve: Codable {
 
     func output(at level: Int) -> Output {
         let t = Double(min(100, max(0, level))) / 100
-        let hardware = t == 0 ? 0 : max(1, Int((Double(maximumHardware) * t).rounded()))
+        let hardware = t == 0 || maximumHardware == 0 ? 0 : max(1, Int((Double(maximumHardware) * t).rounded()))
         // Equal steps change digital white by equal ratios. The panel's backlight
         // runs through the calibrated hardware range in parallel.
         return Output(hardware: hardware, white: lowWhite * pow(highWhite / lowWhite, t))
-    }
-}
-
-struct Calibration: Decodable {
-    let displayUUID: UUID
-    let displayName: String
-    let profilePath: String
-    let curve: BrightnessCurve
-
-    var profileURL: URL {
-        URL(fileURLWithPath: (profilePath as NSString).expandingTildeInPath).standardizedFileURL
-    }
-
-    static func load() throws -> Calibration {
-        let folder = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
-                                                 appropriateFor: nil, create: false)
-        let url = folder.appendingPathComponent("ScreenPairBrightness/calibration.json")
-        let calibration = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
-        guard !calibration.displayName.isEmpty, calibration.curve.isValid(for: 65535) else {
-            throw DimmerError.message("亮度校准中的端点不合法")
-        }
-        return calibration
     }
 }
 

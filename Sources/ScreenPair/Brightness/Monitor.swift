@@ -1,15 +1,23 @@
 import AppKit
 import ColorSync
 
-func connectedDisplay(_ uuid: UUID) -> CGDirectDisplayID? {
-    var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+func externalDisplayIDs() -> [CGDirectDisplayID] {
     var count: UInt32 = 0
-    guard CGGetOnlineDisplayList(UInt32(ids.count), &ids, &count) == .success else { return nil }
-    return ids.prefix(Int(count)).first { id in
-        guard CGDisplayIsBuiltin(id) == 0, CGDisplayIsInMirrorSet(id) == 0,
-              CGDisplayIsActive(id) != 0, CGDisplayIsAsleep(id) == 0,
-              let actual = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() else { return false }
-        return UUID(uuidString: CFUUIDCreateString(nil, actual) as String) == uuid
+    guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+    var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+    guard CGGetOnlineDisplayList(count, &ids, &count) == .success else { return [] }
+    return ids.prefix(Int(count)).filter { CGDisplayIsBuiltin($0) == 0 }
+}
+
+func monitorUUID(_ id: CGDirectDisplayID) -> UUID? {
+    guard let actual = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() else { return nil }
+    return UUID(uuidString: CFUUIDCreateString(nil, actual) as String)
+}
+
+func connectedDisplay(_ uuid: UUID) -> CGDirectDisplayID? {
+    externalDisplayIDs().first { id in
+        CGDisplayIsInMirrorSet(id) == 0 && CGDisplayIsActive(id) != 0 &&
+            CGDisplayIsAsleep(id) == 0 && monitorUUID(id) == uuid
     }
 }
 
@@ -30,7 +38,7 @@ struct ColorRamp {
     var peak: Double { Double(channels.compactMap(\.last).max() ?? 0) }
 
     init(profile: URL) throws {
-        let bad = DimmerError.message("夜间颜色描述文件缺少可用的 RGB 校准曲线")
+        let bad = DimmerError.message("当前颜色描述文件缺少可用的 RGB 校准曲线")
         guard let profile = ColorSyncProfileCreateWithURL(profile as CFURL, nil)?.takeRetainedValue() else { throw bad }
         guard let data = ColorSyncProfileCopyTag(profile, "vcgt" as CFString)?.takeRetainedValue() else {
             let identity = (0..<1024).map { Float($0) / 1023 }
@@ -56,8 +64,20 @@ struct ColorRamp {
         }) else { throw bad }
     }
 
+    init(channels: [[Float]]) { self.channels = channels }
+
+    static func snapshot(_ display: CGDirectDisplayID) throws -> ColorRamp {
+        let count = Int(CGDisplayGammaTableCapacity(display))
+        let error = DimmerError.message("无法读取这块屏当前的校准曲线")
+        guard (2...65536).contains(count) else { throw error }
+        var r = [Float](repeating: 0, count: count), g = r, b = r, used: UInt32 = 0
+        guard CGGetDisplayTransferByTable(display, UInt32(count), &r, &g, &b, &used) == .success,
+              (2...count).contains(Int(used)) else { throw error }
+        return ColorRamp(channels: [r, g, b].map { Array($0.prefix(Int(used))) })
+    }
+
     func apply(to display: CGDirectDisplayID, white: Double) throws {
-        let scale = Float(white / peak)
+        let scale: Float = peak == 0 ? 1 : Float(white / peak)
         let rgb = channels.map { $0.map { min(1, $0 * scale) } }
         guard CGSetDisplayTransferByTable(display, UInt32(rgb[0].count), rgb[0], rgb[1], rgb[2]) == .success else {
             throw DimmerError.message("macOS 尚未应用外接屏的亮度曲线")
@@ -65,12 +85,8 @@ struct ColorRamp {
     }
 
     func matches(_ display: CGDirectDisplayID, white: Double) -> Bool {
-        let count = Int(CGDisplayGammaTableCapacity(display))
-        guard (2...65536).contains(count) else { return false }
-        var r = [Float](repeating: 0, count: count), g = r, b = r, used: UInt32 = 0
-        guard CGGetDisplayTransferByTable(display, UInt32(count), &r, &g, &b, &used) == .success,
-              used >= 2, used <= UInt32(count) else { return false }
-        let actual = [r, g, b], scale = Float(white / peak)
+        guard let actual = try? Self.snapshot(display).channels else { return false }
+        let used = actual[0].count, scale = peak == 0 ? 1 : Float(white / peak)
         for ch in 0..<3 {
             for fraction in [0.25, 0.5, 1.0] {
                 let i = Int((Double(used - 1) * fraction).rounded())
@@ -105,7 +121,7 @@ struct DDC {
         }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         guard task.terminationStatus == 0, let result = String(data: data, encoding: .utf8) else {
-            throw DimmerError.message("无法与外接显示器通信")
+            throw DimmerError.message("显示器未响应 DDC/CI 亮度命令")
         }
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -118,4 +134,56 @@ struct DDC {
     }
 
     func write(_ value: Int) throws { _ = try run(["set", "luminance", String(value)]) }
+}
+
+struct BrightnessTarget: Equatable {
+    let display: CGDirectDisplayID
+    let profile: URL
+}
+
+protocol BrightnessDevice {
+    var uuid: UUID { get }
+    var target: BrightnessTarget? { get }
+    func maximum() throws -> Int
+    func read() throws -> Int
+    func write(_ value: Int) throws
+    func original(_ target: BrightnessTarget) throws -> ColorRamp
+    func capture(_ target: BrightnessTarget) throws -> ColorRamp
+    func apply(_ ramp: ColorRamp, white: Double, to target: BrightnessTarget) throws
+    func matches(_ ramp: ColorRamp, white: Double, on target: BrightnessTarget) -> Bool
+}
+
+// Workspace notifications can arrive while a helper process is reading a monitor.
+// Share the sleep/session gate with workers so they recheck it before each write.
+final class BrightnessDesktop {
+    private let lock = NSLock()
+    private var suspended = false
+    func setSuspended(_ value: Bool) { lock.withLock { suspended = value } }
+    var active: Bool { !lock.withLock { suspended } && DisplayTopology.sessionActive }
+}
+
+struct BrightnessMonitor: BrightnessDevice {
+    let ddc: DDC
+    let desktop: BrightnessDesktop
+    var uuid: UUID { ddc.display }
+    var target: BrightnessTarget? {
+        guard desktop.active, let id = connectedDisplay(uuid), let profile = selectedProfile(id) else { return nil }
+        return BrightnessTarget(display: id, profile: profile)
+    }
+    func maximum() throws -> Int {
+        guard FileManager.default.isExecutableFile(atPath: ddc.binary.path) else {
+            throw DimmerError.message("未找到 m1ddc 调光工具")
+        }
+        return try ddc.read("max")
+    }
+    func read() throws -> Int { try ddc.read() }
+    func write(_ value: Int) throws { try ddc.write(value) }
+    func original(_ target: BrightnessTarget) throws -> ColorRamp { try ColorRamp(profile: target.profile) }
+    func capture(_ target: BrightnessTarget) throws -> ColorRamp { try ColorRamp.snapshot(target.display) }
+    func apply(_ ramp: ColorRamp, white: Double, to target: BrightnessTarget) throws {
+        try ramp.apply(to: target.display, white: white)
+    }
+    func matches(_ ramp: ColorRamp, white: Double, on target: BrightnessTarget) -> Bool {
+        ramp.matches(target.display, white: white)
+    }
 }
