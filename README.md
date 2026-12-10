@@ -106,8 +106,8 @@ swift test
 
 ## 隐私与卸载
 
-窗口和通知规则通过 macOS 辅助功能接口在本机运行。布局记忆保存在 `~/Library/Application Support/ScreenPair/layouts.json`，只包含应用标识、窗口标题的 SHA-256 摘要、显示器 UUID 和窗口位置，不保存标题原文。通知路由只比较可见卡片的标识和窗口位置，标题与正文不参与处理。键盘规则通过修饰键和虚拟键码识别应用切换、快捷命令及回车确认，不读取或保存输入的文字。访达交接会临时比较本地文档地址。截图由 macOS 完成，ScreenPair 只读取缩略图窗口的位置和尺寸。应用无需账号，源码没有网络服务依赖。
+窗口和通知规则通过 macOS 辅助功能接口在本机运行。布局记忆保存在 `~/Library/Application Support/ScreenPair/layouts.json`，包含应用标识、窗口标题的 SHA-256 摘要、标准窗口序号、窗口位置与大小、显示器 UUID 与工作区，以及记录时间，不保存标题原文。通知路由只比较可见卡片的标识和窗口位置，标题与正文不参与处理。键盘规则通过修饰键和虚拟键码识别应用切换、快捷命令及回车确认，不读取或保存输入的文字。访达交接会临时比较本地文档地址。截图由 macOS 完成，ScreenPair 只读取缩略图窗口的位置和尺寸。应用无需账号，源码没有网络服务依赖。
 
-卸载前可取消「设置 → 登录时打开」，然后退出并移走 ScreenPair.app。若需要清除偏好，退出后执行 `defaults delete io.github.foolyuyu.ScreenPair`；布局记忆和亮度映射在 `~/Library/Application Support/ScreenPair/`，删除该文件夹即可。
+卸载前可取消「设置 → 登录时打开」，然后退出并移走 ScreenPair.app。若需要清除偏好，退出后执行 `defaults delete io.github.foolyuyu.ScreenPair`。只清除布局记忆时，退出后删除 `~/Library/Application Support/ScreenPair/layouts.json` 即可。
 
 [MIT 许可证](LICENSE)

@@ -2,15 +2,16 @@ import CoreGraphics
 import CryptoKit
 import Foundation
 
-/// A window as it can be recognized after its app or the Mac restarts. The title is
-/// kept only as a SHA-256 digest.
 public struct WindowSignature: Codable, Hashable {
     public let bundle: String
     public let title: String
+    /// Zero-based position among AX standard windows. Older files omitted this field.
+    public let ordinal: Int?
 
-    public init(bundle: String, title: String?) {
+    public init(bundle: String, title: String?, ordinal: Int = 0) {
         self.bundle = bundle
         self.title = SHA256.hash(data: Data((title ?? "").utf8)).map { String(format: "%02x", $0) }.joined()
+        self.ordinal = ordinal
     }
 }
 
@@ -26,6 +27,7 @@ public struct ArchivedWindow: Codable, Equatable {
     public let frame: CGRect
     public let screen: Screen
     public let seen: Date
+    public var placement: WindowPlacement { WindowPlacement(frame: frame, display: screen.display) }
 }
 
 /// The last extended layout of each display set, kept across restarts of ScreenPair,
@@ -37,7 +39,6 @@ public struct LayoutArchive: Codable, Equatable {
 
     public init() {}
 
-    /// A missing, unreadable or newer file starts an empty archive.
     public init(data: Data?) {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
@@ -56,56 +57,78 @@ public struct LayoutArchive: Codable, Equatable {
 
     public func hasLayout(for displays: [Display]) -> Bool { !(desktops[Self.key(displays)] ?? []).isEmpty }
 
-    /// Replaces what is known about each app that has windows now. Apps that are closed
-    /// keep their last layout until they have not been seen for 30 days.
+    /// Merge the observed windows. A closed document or an unavailable sibling keeps
+    /// its last placement. An AX window whose title changed can retire its old signature.
     @discardableResult
-    public mutating func record(_ windows: [(WindowSignature, WindowPlacement)], on displays: [Display], at now: Date) -> Bool {
+    public mutating func record(_ windows: [(WindowSignature, WindowPlacement)], on displays: [Display],
+                                at now: Date, replacing previous: [WindowSignature] = []) -> Bool {
+        guard Set(displays.map(\.id)).count > 1 else { return false }
         let before = self
         let key = Self.key(displays)
-        let present = Set(windows.map(\.0.bundle))
-        var entries = (desktops[key] ?? []).filter { !present.contains($0.signature.bundle) }
-        for (signature, placement) in windows {
-            let screen = ArchivedWindow.Screen(id: placement.display.id, frame: placement.display.frame, usable: placement.display.usable)
-            // Refresh an unchanged entry's date at most daily so idle desktops cause no writes.
-            let old = before.desktops[key]?.first { $0.signature == signature && $0.frame == placement.frame && $0.screen == screen }
-            let seen = old.map { now.timeIntervalSince($0.seen) < 24 * 3600 ? $0.seen : now } ?? now
-            entries.append(ArchivedWindow(signature: signature, frame: placement.frame, screen: screen, seen: seen))
+        var remaining = desktops[key] ?? []
+        for signature in previous {
+            let matches = remaining.indices.filter { remaining[$0].signature == signature }
+            if matches.count == 1 { remaining.remove(at: matches[0]) }
         }
-        // A stable order keeps an unchanged layout equal to the saved one.
-        desktops[key] = entries.sorted {
-            ($0.signature.bundle, $0.signature.title, $0.frame.minX, $0.frame.minY) <
-                ($1.signature.bundle, $1.signature.title, $1.frame.minX, $1.frame.minY)
+        var updated: [ArchivedWindow] = []
+        let known = Set(remaining.map(\.signature))
+        // Reserve exact slots before consuming same-title records with a changed
+        // ordinal (including duplicate-title records from a pre-ordinal file).
+        let ordered = windows.filter { known.contains($0.0) } + windows.filter { !known.contains($0.0) }
+        for (signature, placement) in ordered {
+            let screen = ArchivedWindow.Screen(id: placement.display.id, frame: placement.display.frame, usable: placement.display.usable)
+            let candidates = remaining.indices.filter {
+                let other = remaining[$0].signature
+                return other.bundle == signature.bundle && other.title == signature.title
+            }
+            let index = candidates.first { remaining[$0].signature == signature }
+                ?? candidates.first
+            let old = index.map { remaining.remove(at: $0) }
+            let unchanged = old?.signature == signature && old?.frame == placement.frame && old?.screen == screen
+            let seen = old.flatMap { unchanged && now.timeIntervalSince($0.seen) < 86400 ? $0.seen : nil } ?? now
+            updated.append(ArchivedWindow(signature: signature, frame: placement.frame, screen: screen, seen: seen))
+        }
+        desktops[key] = (remaining + updated).sorted {
+            ($0.signature.bundle, $0.signature.title, $0.signature.ordinal ?? -1, $0.frame.minX, $0.frame.minY) <
+            ($1.signature.bundle, $1.signature.title, $1.signature.ordinal ?? -1, $1.frame.minX, $1.frame.minY)
         }
         prune(at: now)
         return self != before
     }
 
-    public mutating func prune(at now: Date) {
+    @discardableResult
+    public mutating func prune(at now: Date) -> Bool {
+        let before = desktops
         for key in Array(desktops.keys) {
             let kept = desktops[key]?.filter { now.timeIntervalSince($0.seen) < Self.lifetime } ?? []
             desktops[key] = kept.isEmpty ? nil : kept
         }
+        return before != desktops
     }
 
-    /// `windows` lists every current standard window of the apps concerned. A window gets
-    /// a place when exactly one current window and one record share its title, or when
-    /// its app has exactly one window now and one record.
-    public func places<ID: Hashable>(for windows: [ID: WindowSignature], on displays: [Display]) -> [ID: CGRect] {
-        let entries = desktops[Self.key(displays)] ?? []
-        var result: [ID: CGRect] = [:]
-        let byBundle = Dictionary(grouping: windows, by: { $0.value.bundle })
-        for (bundle, current) in byBundle {
+    /// Include every current standard window, even if only one is eligible to move.
+    public func matches<ID: Hashable>(for windows: [ID: WindowSignature], on displays: [Display],
+                                      at now: Date) -> [ID: ArchivedWindow] {
+        let entries = (desktops[Self.key(displays)] ?? []).filter { now.timeIntervalSince($0.seen) < Self.lifetime }
+        var result: [ID: ArchivedWindow] = [:]
+        for (bundle, current) in Dictionary(grouping: windows, by: { $0.value.bundle }) {
             let records = entries.filter { $0.signature.bundle == bundle }
             for (id, signature) in current {
-                let sameTitle = records.filter { $0.signature == signature }
-                let record: ArchivedWindow?
-                if sameTitle.count == 1, current.filter({ $0.value == signature }).count == 1 { record = sameTitle[0] }
-                else if sameTitle.isEmpty, current.count == 1, records.count == 1 { record = records[0] }
-                else { record = nil }
-                guard let record, let screen = displays.first(where: { $0.id == record.screen.id }) else { continue }
-                result[id] = screen.restoring(record.frame, from: record.screen.display)
+                let sameTitle = records.filter { $0.signature.title == signature.title }
+                if sameTitle.count == 1, current.filter({ $0.value.title == signature.title }).count == 1 {
+                    result[id] = sameTitle[0]
+                } else if sameTitle.isEmpty, current.count == 1, records.count == 1,
+                          records[0].signature.ordinal == nil || records[0].signature.ordinal == signature.ordinal {
+                    result[id] = records[0]
+                }
             }
         }
         return result
+    }
+
+    public func places<ID>(for windows: [ID: WindowSignature], on displays: [Display], at now: Date = Date()) -> [ID: CGRect] {
+        matches(for: windows, on: displays, at: now).compactMapValues { record in
+            displays.first { $0.id == record.screen.id }?.restoring(record.frame, from: record.placement.display)
+        }
     }
 }
