@@ -23,7 +23,7 @@ final class DisplayMapping {
         let connection: Connection
         let hardware: Int
         let transfer: ColorRamp
-        let level: Int
+        var level: Int
         var modified = false
     }
     private let device: BrightnessDevice
@@ -49,12 +49,16 @@ final class DisplayMapping {
     }
 
     var status: BrightnessStatus {
-        BrightnessStatus(calibration: config, level: tracking ?? config?.level ?? 0,
-                         available: paused || preview != nil ? nil : available)
+        BrightnessStatus(calibration: config, level: preview?.level ?? tracking ?? config?.level ?? 0,
+                         available: paused || rollbackPending ? nil : available)
     }
 
     func step(_ direction: BrightnessStep) {
-        guard let config, !paused, preview == nil, available != nil else { return }
+        guard let config, !paused, !rollbackPending, available != nil else { return }
+        if let level = preview?.level {
+            preview?.level = direction.next(from: level)
+            return
+        }
         intent = direction.next(from: intent ?? tracking ?? config.level)
         dial.reset()
         tracking = nil
@@ -62,6 +66,7 @@ final class DisplayMapping {
 
     func invalidate() {
         connection = nil
+        lastVerification = -.infinity
         available = nil
         tracking = nil
         intent = nil
@@ -125,6 +130,7 @@ final class DisplayMapping {
         guard preview == nil, var config else { return 4 }
         guard let target = device.target, target.profile == config.profileURL else { invalidate(); return 3 }
         let connection = try connect(target)
+        guard config.curve.isValid(for: connection.maximum) else { throw DimmerError.message("背光端点超过了显示器的量程") }
         let raw = try read(connection)
         var value = intent ?? config.level
         if intent == nil {
@@ -151,9 +157,15 @@ final class DisplayMapping {
         return 1.25
     }
 
-    func failedPoll() { available = nil; connection = nil }
+    func failedPoll() { available = nil; connection = nil; lastVerification = -.infinity }
 
     func begin() throws -> BrightnessEditorValues {
+        if rollbackPending, let preview, let target = device.target, target.profile != preview.connection.target.profile {
+            // The user explicitly selected a new profile. Never replay the old LUT onto it.
+            self.preview = nil
+            applied = nil
+            rollbackPending = false
+        }
         if preview != nil { try cancel() }
         if intent != nil { _ = try poll() }
         guard let target = device.target else { throw DimmerError.message("屏幕处于镜像、休眠状态或缺少当前 ICC 描述文件") }
@@ -161,6 +173,7 @@ final class DisplayMapping {
         let raw = try read(connection), transfer = try device.capture(target)
         try check(target)
         let level = config?.level ?? Int((Double(raw) * 100 / Double(connection.maximum)).rounded())
+        available = config?.profileURL == target.profile ? target : nil
         preview = Preview(connection: connection, hardware: raw, transfer: transfer, level: level)
         dial.reset()
         tracking = nil

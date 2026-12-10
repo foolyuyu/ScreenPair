@@ -40,6 +40,14 @@ ScreenPair 是一个原生 macOS 菜单栏应用，面向扩展显示桌面。�
 
 点击缩略图用默认看图应用打开，拖动可发送到聊天框，右键可拷贝或在访达中显示。打开图片或在访达中定位时，预览所在屏会作为这次动作的来源。截图采用系统截图的保存目录，默认桌面。
 
+### 外接屏亮度
+
+在 Apple Silicon Mac 上，打开「设置 → 外接屏亮度 → 设置映射…」，选择支持 DDC/CI 的外接屏。拖动滑块可以在该屏预览最亮一档的硬件背光和白色上限，以及最暗一档的白色上限。最暗一档的硬件背光固定为 0，中间档位按比例调整背光和白色输出。点「保存」回到当前档位，点「取消」或关闭窗口会还原预览前的背光和校准曲线。
+
+将鼠标移到已设置的外接屏，按键盘亮度键 F1/F2 即可调节。每次移动一个 1/16 档位，长按可连续调节，屏幕亮暗直接反馈变化。机身按键也能调节，可在「设置 → 外接屏亮度」查看同一刻度的当前值。鼠标在内屏或未设置的屏上时，亮度键交给 macOS。合盖只用已设置的一块外屏时也可使用。亮度键沿用 ScreenPair 的辅助功能权限。
+
+每块屏的映射按 UUID 单独保存在 `~/Library/Application Support/ScreenPair/Brightness/`，绑定设置时选中的 ICC 描述文件。断开、镜像、锁屏、睡眠或切换 ICC 时停止调节。暂停映射或退出时会恢复该 ICC 的原始校准曲线。由旧版迁移时，请先退出独立亮度应用；首次启动会读取旧的 `ScreenPairBrightness/calibration.json` 及档位。主应用已内置固定版本的 [m1ddc v1.3.4](https://github.com/waydabber/m1ddc/tree/v1.3.4)。
+
 ### 通知
 
 在外屏点过编辑器，把指针移回内屏，随后到达的系统通知会出现在内屏。横幅出现后可以继续移动鼠标，它会留在原处，直到收起或有新通知到达。通知开关默认开启，需要辅助功能权限。可以直接在原生卡片上点开、关闭或使用应用提供的操作。
@@ -87,23 +95,6 @@ swift test
 运行 `./scripts/package.sh --universal` 生成双架构 ZIP 和 SHA-256 校验文件。本机长期使用时，可以把钥匙串中代码签名证书的 40 位 SHA-1 指纹写入 `~/Library/Application Support/ScreenPair/signing-identity`。之后打包会使用这张证书，证书或私钥缺失会报错。首次从临时签名切换时需要重新授权一次，后续使用相同应用标识、签名身份和安装路径更新，macOS 通常可以沿用权限。要对单次打包指定签名，可设置 `SCREENPAIR_SIGN_IDENTITY`。两种配置都缺省时使用临时签名。发布可在应用内安装的版本时，递增 `Bundle/Info.plist` 中的版本号和构建号，沿用原证书打包，在对应的 GitHub 正式 Release（标签 `vX.Y.Z`）中上传同一次构建的 Universal ZIP、`.zip.sig` 和 `.sha256`。临时签名构建只生成 ZIP 和校验文件。
 
 使用 `ScreenPair.app/Contents/MacOS/ScreenPair --diagnose` 可以查看当前启动环境识别到的显示器数量和两项权限状态。终端和从访达启动的应用可能拥有不同的授权，日常使用以菜单里的「验证截屏权限」为准。应用退出后，可通过 `open -g -a /path/to/ScreenPair.app --args --verify-capture` 让新启动的菜单栏进程执行同一项验证。结果写入子系统 `io.github.foolyuyu.ScreenPair` 的 `status` 日志。
-
-### 可选的外接屏亮度映射
-
-在 Apple Silicon Mac 上，独立的菜单栏应用 ScreenPairBrightness 可为一台支持 DDC/CI 的外接屏设置 0–100 亮度刻度。菜单栏滑块可以直接选档。机身按键也可调节。程序读取连续的机身操作，在读数稳定后写回对应背光。机身菜单显示实际硬件值，Mac 菜单栏显示映射后的数值。例如把上限设为硬件 40 后，选择新刻度 100，机身最终会显示 40。拔线、镜像、锁屏或切换到其他颜色描述文件时，程序停止调节。
-
-执行 `./scripts/package-brightness.sh` 构建 `dist/ScreenPairBrightness.app`。脚本使用固定版本的 [m1ddc](https://github.com/waydabber/m1ddc)。复制应用到「应用程序」，在 `~/Library/Application Support/ScreenPairBrightness/calibration.json` 中设置显示器 UUID、名称、当前 ICC 文件路径和两个端点。UUID 可用应用包内的 `Contents/Helpers/m1ddc display list detailed` 查询。以下数字是一组夜间校准示例。
-
-```json
-{
-  "displayUUID": "00000000-0000-0000-0000-000000000000",
-  "displayName": "外接显示器",
-  "profilePath": "~/Library/ColorSync/Profiles/Monitor Night.icc",
-  "curve": { "maximumHardware": 40, "lowWhite": 0.55, "highWhite": 0.80 }
-}
-```
-
-这里的 0 使用硬件 0 和 55% 的白色输出，100 使用硬件 40 和 80% 的白色输出。背光在两个硬件端点之间按整数步进，白色输出按相同比例逐档增加。百分比表示数字信号的白色上限。使用带表格式校准曲线或无校准曲线的显示器 ICC 文件。启动后也可以通过应用包内的 `Contents/MacOS/ScreenPairBrightness --set 50` 选档。菜单里的「暂停映射」或「退出外接屏亮度」会恢复当前 ICC 文件的校准曲线。
 
 ## 验证
 

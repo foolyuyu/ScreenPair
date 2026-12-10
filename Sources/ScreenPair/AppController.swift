@@ -14,6 +14,8 @@ import ServiceManagement
     }
     private let screenshots = Screenshots()
     private let shortcuts = ScreenshotShortcuts()
+    private let brightness = BrightnessFeature()
+    private var brightnessRows: [UUID: NSMenuItem] = [:]
     private let menu = NSMenu()
     private let updates: UpdatePanel
     private var item: NSStatusItem?
@@ -64,6 +66,10 @@ import ServiceManagement
         menu.autoenablesItems = false
         barItem.menu = menu
         item = barItem
+        brightness.levelChanged = { [weak self] config, level in
+            self?.brightnessRows[config.displayUUID]?.title = "\(config.displayName) · \(level)"
+        }
+        brightness.start { [weak self] in self?.interaction.screen }
         shortcuts.bind(to: interaction, available: { [weak self] in
             guard let self, !self.sleeping else { return false }
             self.access.observe(preflight: CGPreflightScreenCaptureAccess())
@@ -119,6 +125,7 @@ import ServiceManagement
     private func refresh() {
         let updated = sleeping ? DisplayTopology([]) : DisplayTopology.read()
         let trusted = AXIsProcessTrusted()
+        brightness.refreshKeys(trusted: trusted)
         if updated != desktop {
             let wasExtended = desktop.isExtended
             desktop = updated
@@ -170,6 +177,7 @@ import ServiceManagement
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        brightness.stop()
         updates.dismiss()
         banners.stop()
         interaction.stop()
@@ -235,6 +243,19 @@ import ServiceManagement
             add(mode.title, #selector(setKeys(_:)), to: keys, key: mode.rawValue, checked: desiredMode == mode)
         }
         if shortcutIssue != nil { add("查看快捷键状态…", #selector(showShortcutIssue), to: keys) }
+        let light = submenu("外接屏亮度", in: settings)
+        if BrightnessFeature.supported {
+            let configured = brightness.configured
+            brightnessRows.removeAll()
+            for config in configured {
+                brightnessRows[config.displayUUID] = add("\(config.displayName) · \(config.level)", nil, to: light)
+            }
+            if !configured.isEmpty { light.addItem(.separator()) }
+            add("设置映射…", #selector(showBrightness), to: light)
+            if !configured.isEmpty {
+                add("暂停亮度映射", #selector(pauseBrightness), to: light, checked: brightness.paused)
+            }
+        } else { add("需要 Apple Silicon", nil, to: light) }
         settings.addItem(.separator())
         let permissions = submenu("权限", in: settings)
         if trusted { add("辅助功能已允许", nil, to: permissions) }
@@ -245,6 +266,10 @@ import ServiceManagement
         add("登录时打开", #selector(toggleLogin), to: settings, checked: SMAppService.mainApp.status == .enabled)
     }
 
+    @objc private func showBrightness() {
+        if let screen = menuScreen { brightness.showSettings(on: screen) }
+    }
+    @objc private func pauseBrightness() { brightness.togglePause() }
     @objc private func checkForUpdates() { updates.check(on: menuScreen.map(displayID)) }
 
     @discardableResult private func add(_ title: String, _ action: Selector?, to menu: NSMenu,

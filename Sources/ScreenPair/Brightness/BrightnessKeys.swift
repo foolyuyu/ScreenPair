@@ -15,6 +15,11 @@ struct BrightnessKeyRoute {
     // A key-up belongs to the key sequence even if the pointer has since moved.
     private var swallowed: Set<BrightnessStep> = []
 
+    static func routes(to display: CGDirectDisplayID, builtIn: Bool, status: BrightnessStatus?, profile: URL?) -> Bool {
+        guard !builtIn, let status, let config = status.calibration, let ready = status.available else { return false }
+        return ready.display == display && ready.profile == profile && config.profileURL == profile
+    }
+
     mutating func consume(subtype: Int, data: Int, adjust: (BrightnessStep) -> Bool) -> Bool {
         guard subtype == 8 else { return false }
         let direction: BrightnessStep
@@ -51,7 +56,7 @@ final class BrightnessKeys {
         }
         guard tap == nil else { return }
         let mask = CGEventMask(1) << NSEvent.EventType.systemDefined.rawValue
-        tap = CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap,
+        tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                                 eventsOfInterest: mask, callback: { _, type, event, info in
             let pass = Unmanaged.passUnretained(event)
             guard let info else { return pass }

@@ -61,7 +61,10 @@ final class UpdateTests: XCTestCase {
         XCTAssertEqual(entries[1].submenu?.items.map(\.title), ["截取整个操作屏", "截取选区或窗口…"])
         let settings = try XCTUnwrap(entries[2].submenu)
         XCTAssertEqual(settings.items.filter { !$0.isSeparatorItem }.map(\.title),
-                       ["窗口跟随规则", "排除应用", "通知跟随指针", "截图快捷键", "权限", "登录时打开"])
+                       ["窗口跟随规则", "排除应用", "通知跟随指针", "截图快捷键", "外接屏亮度", "权限", "登录时打开"])
+        let brightness = try XCTUnwrap(settings.item(withTitle: "外接屏亮度")?.submenu)
+        XCTAssertEqual(brightness.items.map(\.title), [BrightnessFeature.supported ? "设置映射…" : "需要 Apple Silicon"])
+        XCTAssertEqual(brightness.items.first?.isEnabled, BrightnessFeature.supported)
         XCTAssertEqual(settings.item(withTitle: "窗口跟随规则")?.submenu?.items.count, 5)
         XCTAssertNotNil(settings.item(withTitle: "权限")?.submenu?.item(withTitle: "验证截屏权限"))
         XCTAssertTrue(entries[3].isEnabled)
