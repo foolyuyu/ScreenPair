@@ -35,12 +35,15 @@ enum ThumbnailPlacement {
     }
 }
 
-/// Moves the native screenshot thumbnail to the display under the pointer. It only
-/// listens to keys, never reads pixels, and writes one position per presentation:
-/// repeated writes interrupt the system's slide-in animation.
-final class ScreenshotThumbnail {
+/// Moves the native screenshot thumbnail to the display under the pointer. It
+/// watches the screenshot keys and the screenshot UI's new windows, never reads
+/// pixels, and writes one position per presentation: repeated writes interrupt
+/// the system's slide-in animation.
+final class ScreenshotThumbnail: NSObject {
     static let bundleID = "com.apple.screencaptureui"
     private var tap: CFMachPort?
+    private var observer: AXObserver?
+    private var observedPID: pid_t?
     private var timer: Timer?
     private var deadline: TimeInterval = 0
     private var lastSize: CGSize?
@@ -52,6 +55,8 @@ final class ScreenshotThumbnail {
         guard enabled else {
             if let tap { CFMachPortInvalidate(tap) }
             tap = nil
+            NSWorkspace.shared.notificationCenter.removeObserver(self)
+            stopObserving()
             finish()
             return
         }
@@ -82,6 +87,46 @@ final class ScreenshotThumbnail {
             CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
             CGEvent.tapEnable(tap: tap, enable: true)
         }
+        // The ⌘⇧5 toolbar's capture button, the Screenshot app and timed captures
+        // present a thumbnail without a key at that moment.
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(launched(_:)),
+                                                          name: NSWorkspace.didLaunchApplicationNotification, object: nil)
+        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleID).first { observe(app.processIdentifier) }
+    }
+
+    @objc private func launched(_ note: Notification) {
+        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+              app.bundleIdentifier == Self.bundleID else { return }
+        observe(app.processIdentifier)
+    }
+
+    private func observe(_ pid: pid_t) {
+        guard observedPID != pid || observer == nil else { return }
+        stopObserving()
+        var created: AXObserver?
+        guard AXObserverCreate(pid, { _, _, _, info in
+            guard let info else { return }
+            Unmanaged<ScreenshotThumbnail>.fromOpaque(info).takeUnretainedValue().windowAppeared()
+        }, &created) == .success, let created else { return }
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        for name in [kAXWindowCreatedNotification, kAXFocusedWindowChangedNotification] {
+            AXObserverAddNotification(created, applicationElement(pid), name as CFString, context)
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .commonModes)
+        observer = created
+        observedPID = pid
+    }
+
+    private func stopObserving() {
+        if let observer { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes) }
+        observer = nil
+        observedPID = nil
+    }
+
+    private func windowAppeared() {
+        if let pid = observedPID, NSRunningApplication(processIdentifier: pid)?.isTerminated != false { stopObserving(); return }
+        // Keep a longer watch that a screenshot key already started.
+        if timer == nil || deadline - ProcessInfo.processInfo.systemUptime < 5 { watch(for: 5) }
     }
 
     private func watch(for duration: TimeInterval) {
