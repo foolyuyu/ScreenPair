@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import OSLog
+import ScreenPairCore
 
 /// The system screenshot keys that can present a floating thumbnail. Control
 /// variants copy to the clipboard and never show one.
@@ -28,6 +29,11 @@ enum ScreenshotChord: Equatable {
 enum ThumbnailPlacement {
     static func position(on display: CGRect, host: CGSize, thumbnailHeight: CGFloat) -> CGPoint {
         CGPoint(x: display.maxX - host.width, y: display.maxY - thumbnailHeight)
+    }
+
+    static func requiredPosition(on display: Display, host: CGRect, thumbnailHeight: CGFloat) -> CGPoint? {
+        guard !isPlaced(host: host, on: display.usable) else { return nil }
+        return position(on: display.usable, host: host.size, thumbnailHeight: thumbnailHeight)
     }
 
     static func hostIndex(for thumbnail: CGRect, in bounds: [CGRect]) -> Int? {
@@ -123,7 +129,10 @@ final class ScreenshotThumbnail {
     }
 
     func terminated(_ pid: pid_t) {
-        if observedPID == pid { stopObserving() }
+        if observedPID == pid {
+            stopObserving()
+            presentation = ThumbnailPresentation()
+        }
     }
 
     func keyDown(_ key: Int, flags: CGEventFlags) {
@@ -160,7 +169,6 @@ final class ScreenshotThumbnail {
         if let observer { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes) }
         observer = nil
         observedPID = nil
-        presentation = ThumbnailPresentation()
     }
 
     private func watch(for duration: TimeInterval, replaceDeadline: Bool = false) {
@@ -197,16 +205,15 @@ final class ScreenshotThumbnail {
         let pointer = CGEvent(source: nil).flatMap { topology.display(at: $0.location) }
         guard let id = presentation.destination(for: window, size: frame.size, pointer: pointer),
               let screen = screenWithID(id), let host = host(for: frame, pid: pid) else { return }
-        let visible = displayInfo(screen).usable
+        let display = displayInfo(screen)
         presentation.complete(window)
         finish()
-        guard !ThumbnailPlacement.isPlaced(host: host.bounds, on: visible) else { return }
-        let target = ThumbnailPlacement.position(on: visible, host: host.bounds.size, thumbnailHeight: frame.height)
+        guard let target = ThumbnailPlacement.requiredPosition(on: display, host: host.bounds, thumbnailHeight: frame.height) else { return }
         let written = setPosition(window, to: target)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [log] in
             let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, host.id) as? [[String: Any]]
             let actual = rows?.first.flatMap { ThumbnailHost($0, pid: pid)?.bounds }
-            let aligned = actual.map { ThumbnailPlacement.isPlaced(host: $0, on: visible) } ?? false
+            let aligned = actual.map { ThumbnailPlacement.isPlaced(host: $0, on: display.usable) } ?? false
             log.notice("缩略图移到显示器 \(id) 写入 \(written) 对齐 \(aligned) 宿主 \(String(describing: actual), privacy: .public)")
         }
     }

@@ -23,12 +23,6 @@ final class DisplayTests: XCTestCase {
         XCTAssertNil(Display.containingMost(of: w.offsetBy(dx: 10000, dy: 0), in: [laptop, desk]))
     }
 
-    func testCropStopsAtStartingDisplayAndConvertsYAxis() {
-        let area = clippedSelection(from: CGPoint(x: 1800, y: 300), to: CGPoint(x: 2200, y: 100),
-                                    bounds: CGRect(origin: .zero, size: desk.frame.size))!
-        XCTAssertEqual(topDownRect(area, height: desk.frame.height), CGRect(x: 1800, y: 780, width: 120, height: 200))
-    }
-
     func testReconnectPreservesAnIntentionallySpanningWindow() {
         let spanning = CGRect(x: -100, y: 200, width: 800, height: 400)
         XCTAssertEqual(laptop.restoring(spanning, from: laptop), spanning)
@@ -39,19 +33,6 @@ final class DisplayTests: XCTestCase {
         XCTAssertFalse(Display.titleBarReachable(orphan, on: [laptop]))
         XCTAssertTrue(Display.titleBarReachable(laptop.centeredFrame(for: orphan.size), on: [laptop]))
         XCTAssertEqual(laptop.centeredFrame(for: desk.frame.size), laptop.usable)
-    }
-
-    func testNoAreaOnClick() {
-        XCTAssertNil(clippedSelection(from: .zero, to: .zero, bounds: laptop.frame))
-    }
-
-    func testPreviewOnTheSameScreenInBothArrangements() {
-        for screen in [desk, laptop] {
-            let preview = previewFrame(in: screen.usable, image: CGSize(width: 3840, height: 2160))
-            XCTAssertTrue(screen.usable.contains(preview))
-            XCTAssertEqual(preview.maxX, screen.usable.maxX - 18)
-            XCTAssertEqual(preview.minY, screen.usable.minY + 16)
-        }
     }
 
     func testNormalDockClickAndSecondaryWindowAreEligible() {

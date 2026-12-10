@@ -1,5 +1,6 @@
 import Carbon
 import XCTest
+import ScreenPairCore
 @testable import ScreenPair
 
 final class ScreenshotThumbnailTests: XCTestCase {
@@ -32,12 +33,14 @@ final class ScreenshotThumbnailTests: XCTestCase {
         XCTAssertTrue(presentation.needsPlacement(1))
     }
 
-    func testUsableCornerExcludesBottomOrRightDockAndIdentifiesTheMatchingHost() {
+    func testUsableCornerExcludesBottomOrRightDockAndIdentifiesTheMatchingHost() throws {
         let display = CGRect(x: 1280, y: -248, width: 1920, height: 1080)
         for visible in [CGRect(x: 1280, y: -224, width: 1920, height: 990),
                         CGRect(x: 1280, y: -224, width: 1840, height: 1056)] {
-            let target = ThumbnailPlacement.position(on: visible, host: display.size, thumbnailHeight: 83)
+            let screen = Display(id: "external", frame: display, usable: visible)
+            let target = try XCTUnwrap(ThumbnailPlacement.requiredPosition(on: screen, host: display, thumbnailHeight: 83))
             let actual = host(afterWriting: target, host: display.size, thumbnailHeight: 83)
+            XCTAssertNil(ThumbnailPlacement.requiredPosition(on: screen, host: actual, thumbnailHeight: 83))
             XCTAssertTrue(ThumbnailPlacement.isPlaced(host: actual, on: visible))
             XCTAssertFalse(ThumbnailPlacement.isPlaced(host: display, on: visible))
             let thumbnail = CGRect(x: actual.maxX - 120, y: actual.maxY - 83, width: 120, height: 83)

@@ -66,22 +66,6 @@ public struct Display: Equatable {
     }
 }
 
-public func topDownRect(_ rect: CGRect, height: CGFloat) -> CGRect {
-    CGRect(x: rect.minX, y: height - rect.maxY, width: rect.width, height: rect.height)
-}
-
-public func clippedSelection(from start: CGPoint, to end: CGPoint, bounds: CGRect) -> CGRect? {
-    let rect = CGRect(x: min(start.x, end.x), y: min(start.y, end.y),
-                      width: abs(start.x - end.x), height: abs(start.y - end.y)).intersection(bounds)
-    return rect.isEmpty ? nil : rect
-}
-
-public func previewFrame(in visible: CGRect, image: CGSize) -> CGRect {
-    let scale = min(182 / max(1, image.width), 116 / max(1, image.height))
-    let size = CGSize(width: max(12, (image.width * scale).rounded()) + 8, height: max(12, (image.height * scale).rounded()) + 8)
-    return CGRect(x: visible.maxX - size.width - 18, y: visible.minY + 16, width: size.width, height: size.height)
-}
-
 public func near(_ lhs: CGRect, _ rhs: CGRect, tolerance: CGFloat = 2) -> Bool {
     abs(lhs.minX - rhs.minX) <= tolerance && abs(lhs.minY - rhs.minY) <= tolerance &&
         abs(lhs.width - rhs.width) <= tolerance && abs(lhs.height - rhs.height) <= tolerance
