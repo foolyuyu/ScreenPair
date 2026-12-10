@@ -77,3 +77,32 @@ final class LayoutMemoryTests: XCTestCase {
         XCTAssertEqual(memory.observe(displays: [a, b], windows: [1: placement(300, a)], settled: true)[1], placement(100, a).frame)
     }
 }
+
+extension LayoutMemoryTests {
+    func testStartupAndResumingOnlySeedExistingWindowsEvenWithAnArchive() {
+        var memory = LayoutMemory<Int>()
+        let archive = [1: placement(1300, b)]
+        XCTAssertTrue(memory.observe(displays: [a, b], windows: [1: placement(100, a)], settled: true, archived: archive).isEmpty)
+        XCTAssertFalse(memory.hasPendingMoves)
+        _ = memory.observe(displays: [a], windows: [3: placement(200, a)], settled: true)
+        XCTAssertFalse(memory.trackedWindows.contains(3))
+    }
+
+    func testReconnectRespectsClaimAndIdentityBeforeUsingArchiveForReopenedOrHiddenWindows() {
+        var memory = unplug()
+        _ = memory.observe(displays: [a, b], windows: [:], settled: false)
+        memory.finish(2)
+        memory.finish(3) // Reopened while unplugged and already claimed on the returning desktop.
+        let disk = [1: placement(1600, b), 2: placement(1400, b), 3: placement(1500, b), 4: placement(1450, b)]
+        let current = [1: placement(100, a), 2: placement(200, a), 3: placement(300, a), 4: placement(400, a)]
+        XCTAssertTrue(memory.observe(displays: [a, b], windows: current, settled: true, unavailable: [4], archived: disk).isEmpty)
+        XCTAssertEqual(memory.observe(displays: [a, b], windows: current, settled: true), [4: placement(1450, b).frame])
+    }
+
+    func testSecondDisconnectDuringRestoreKeepsTheOriginalTargets() {
+        var memory = unplug()
+        _ = memory.observe(displays: [a, b], windows: [:], settled: false)
+        _ = memory.observe(displays: [a], windows: [:], settled: false)
+        XCTAssertEqual(memory.observe(displays: [a, b], windows: [2: placement(100, a)], settled: true)[2], placement(1200, b).frame)
+    }
+}

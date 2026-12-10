@@ -118,3 +118,14 @@ final class LayoutArchiveTests: XCTestCase {
         XCTAssertEqual(saved().places(for: [1: sig("notes", "Notes")], on: [a, moved], at: start)[1], at(1500, b).frame.offsetBy(dx: -2200, dy: 0))
     }
 }
+
+extension LayoutArchiveTests {
+    func testFirstSampleOfAReopenedWindowCannotSupplyItsOwnRestoreTarget() {
+        var archive = saved()
+        let original = archive.baseline(for: "notes", on: [a, b])
+        let unknown = archive.baseline(for: "other", on: [a, b])
+        archive.record([(sig("notes", "Notes"), at(220, a)), (sig("other", "first"), at(180, a))], on: [a, b], at: start)
+        XCTAssertEqual(original.places(for: [1: sig("notes", "Notes")], on: [a, b], at: start)[1], at(1500, b).frame)
+        XCTAssertFalse(unknown.hasLayout(for: [a, b]))
+    }
+}

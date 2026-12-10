@@ -130,3 +130,21 @@ final class WindowActionTests: XCTestCase {
         XCTAssertNil(actions.recipient(for: wrong, bundle: "", front: nil, focused: false, at: 2.1))
     }
 }
+
+extension WindowActionTests {
+    func testOnlyUnclaimedCreationAsksTheArchiveAndNeverMovesASheetParentOrExistingWindowOnFocus() {
+        let following = WindowFollowing(mover: WindowMover())
+        let window = AXUIElementCreateApplication(getpid())
+        var asked = 0
+        following.layoutPlacement = { _, _ in asked += 1; return true }
+        for kind in [WindowActions.ResultKind.focus, .sheet, .restored] {
+            XCTAssertFalse(following.offerToLayout(window, kind: kind, claimed: false, fallback: {}))
+        }
+        XCTAssertFalse(following.offerToLayout(window, kind: .created, claimed: true, fallback: {}))
+        XCTAssertTrue(following.offerToLayout(window, kind: .created, claimed: false, fallback: {}))
+        following.pendingLayout = { _ in true }
+        XCTAssertTrue(following.offerToLayout(window, kind: .restored, claimed: false, fallback: {}))
+        XCTAssertFalse(following.offerToLayout(window, kind: .restored, claimed: true, fallback: {}))
+        XCTAssertEqual(asked, 1)
+    }
+}

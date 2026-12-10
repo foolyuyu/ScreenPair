@@ -21,11 +21,14 @@ final class WindowFollowing {
     var followAppSwitch = false
     var pendingLayout: (AXUIElement) -> Bool = { _ in false }
     /// Offered every new window no operation accounts for, before it follows the pointer.
-    var layoutPlacement: (AXUIElement) -> Bool = { _ in false }
+    var layoutPlacement: ((AXUIElement, @escaping () -> Void) -> Bool)?
+    private var monitoringSince = Date.distantFuture
     private var enabled = false
     private var recent: [(result: Result, time: TimeInterval, display: CGDirectDisplayID)] = []
     private var retry: DispatchWorkItem?
     private var presented = [AXUIElement: (pid: pid_t, time: TimeInterval)]()
+    // Keep an unclaimed creation eligible for the existing short action-replay window.
+    private var unclaimed = Set<AXUIElement>()
     private var activation: (pid: pid_t, time: TimeInterval)?
     private var launches: [pid_t: TimeInterval] = [:]
     private var menuSource: (source: Source, display: CGDirectDisplayID)?
@@ -55,6 +58,7 @@ final class WindowFollowing {
         guard enabled != on else { return }
         enabled = on
         if on {
+            monitoringSince = Date()
             dialogs.alreadyHandled = { [weak self] window in
                 guard let self else { return true }
                 return self.presented[window] != nil || self.pendingLayout(window)
@@ -71,6 +75,7 @@ final class WindowFollowing {
             cancel()
             events.stop()
             presented.removeAll()
+            unclaimed.removeAll()
         }
     }
 
@@ -81,20 +86,28 @@ final class WindowFollowing {
     func launched(_ app: NSRunningApplication) {
         dialogs.wake()
         guard enabled, let bundle = app.bundleIdentifier, !excluded(bundle) else { return }
+        watch(app)
+        // Workspace may finish announcing a launch that predates this monitoring session.
+        guard let date = app.launchDate, date >= monitoringSince else { return }
         let started = now
         launches[app.processIdentifier] = started
-        watch(app)
         // Some apps have already made their first window by the time AX starts listening.
-        guard withinApps, app.activationPolicy == .regular else { return }
+        guard withinApps || layoutPlacement != nil, app.activationPolicy == .regular else { return }
         for delay in [0.12, 0.5, 1.4, 3.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self, self.enabled, self.withinApps, !app.isTerminated,
+                guard let self, self.enabled, self.withinApps || self.layoutPlacement != nil, !app.isTerminated,
                       self.launches[app.processIdentifier] == started else { return }
                 self.watch(app)
-                guard app.isActive, let screen = self.interaction.screen,
-                      let window = elementAttribute(applicationElement(app.processIdentifier), kAXFocusedWindowAttribute) else { return }
-                if self.dispatch(Result(pid: app.processIdentifier, element: window, kind: .created), at: self.now, on: displayID(screen)) {
-                    self.launches.removeValue(forKey: app.processIdentifier)
+                guard let screen = self.interaction.screen else { return }
+                let ax = applicationElement(app.processIdentifier)
+                let windows: [AXUIElement]
+                if self.layoutPlacement != nil {
+                    windows = attribute(ax, kAXWindowsAttribute) as? [AXUIElement] ?? []
+                } else if app.isActive, let focused = elementAttribute(ax, kAXFocusedWindowAttribute) {
+                    windows = [focused]
+                } else { return }
+                for window in windows where self.presented[window] == nil {
+                    self.routeEvent(Result(pid: app.processIdentifier, element: window, kind: .created), on: displayID(screen))
                 }
             }
         }
@@ -105,6 +118,7 @@ final class WindowFollowing {
         actions.forget(pid)
         launches.removeValue(forKey: pid)
         recent.removeAll { $0.result.pid == pid }
+        unclaimed.subtract(presented.filter { $0.value.pid == pid }.keys)
         presented = presented.filter { $0.value.pid != pid }
         if menuSource?.source.pid == pid { menuSource = nil }
     }
@@ -342,11 +356,13 @@ final class WindowFollowing {
         actions.prune(at: time)
         launches = launches.filter { time - $0.value <= 12 }
         recent.removeAll { time - $0.time > 0.9 }
+        unclaimed.formIntersection(recent.map { $0.result.element })
     }
 
     private func received(_ pid: pid_t, _ element: AXUIElement, _ notification: String) {
         if notification == kAXWindowMiniaturizedNotification || notification == kAXUIElementDestroyedNotification {
             presented.removeValue(forKey: element)
+            unclaimed.remove(element)
             recent.removeAll { $0.result.element == element }
             return
         }
@@ -364,7 +380,7 @@ final class WindowFollowing {
         case kAXSheetCreatedNotification: kind = .sheet
         case kAXWindowCreatedNotification: kind = .created
         case kAXCreatedNotification:
-            guard withinApps || !actions.records.isEmpty, let role = attribute(element, kAXRoleAttribute) as? String,
+            guard withinApps || layoutPlacement != nil || !actions.records.isEmpty, let role = attribute(element, kAXRoleAttribute) as? String,
                   role == kAXWindowRole || role == kAXSheetRole else { return }
             kind = role == kAXSheetRole ? .sheet : .created
         case kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification: kind = .focus
@@ -372,13 +388,17 @@ final class WindowFollowing {
         }
         let result = Result(pid: pid, element: element, kind: kind, focusChanged: kind == .focus)
         guard (kind != .focus || !actions.records.isEmpty), let screen = interaction.screen else { return }
-        let display = displayID(screen)
+        routeEvent(result, on: displayID(screen))
+    }
+
+    private func routeEvent(_ result: Result, on display: CGDirectDisplayID) {
         let time = now
         prune()
-        if !dispatch(result, at: time, on: display), kind != .focus {
+        let handled = dispatch(result, at: time, on: display)
+        if (!handled || unclaimed.contains(result.element)), result.kind != .focus {
             // The app can post AXWindowCreated before the mouse hit test or workspace
             // activation has returned. Replay only against actions older than this event.
-            if !recent.contains(where: { $0.result.element == element && $0.result.kind == kind }) {
+            if !recent.contains(where: { $0.result.element == result.element && $0.result.kind == result.kind }) {
                 recent.append((result, time, display))
             }
             if recent.count > 24 { recent.removeFirst() }
@@ -401,7 +421,10 @@ final class WindowFollowing {
         prune()
         let buffered = recent
         recent.removeAll()
-        for entry in buffered where !dispatch(entry.result, at: entry.time, on: entry.display) { recent.append(entry) }
+        for entry in buffered {
+            let handled = dispatch(entry.result, at: entry.time, on: entry.display)
+            if !handled || unclaimed.contains(entry.result.element) { recent.append(entry) }
+        }
     }
 
     private func menuEvent(_ pid: pid_t, selected: Bool) {
@@ -439,7 +462,7 @@ final class WindowFollowing {
     }
 
     private func displayForDialog(_ owner: NSRunningApplication) -> CGDirectDisplayID? {
-        guard enabled, let bundle = owner.bundleIdentifier, bundle != NotificationBannerAX.bundleID, !excluded(bundle) else { return nil }
+        guard enabled, let bundle = owner.bundleIdentifier, bundle != ScreenshotThumbnail.bundleID, bundle != NotificationBannerAX.bundleID, !excluded(bundle) else { return nil }
         let systemHost = owner.activationPolicy != .regular && bundle.hasPrefix("com.apple.") &&
             owner.bundleURL?.standardizedFileURL.path.hasPrefix("/System/") == true
         let time = now
@@ -473,6 +496,7 @@ final class WindowFollowing {
         guard action.released != nil, let pid = processID(of: window), let screen = screenWithID(action.sourceDisplay),
               mover.recall(window, to: screen) else { return false }
         action.delivered.insert(window)
+        unclaimed.remove(window)
         presented[window] = (pid, now)
         return true
     }
@@ -505,12 +529,19 @@ final class WindowFollowing {
         }
     }
 
+    func offerToLayout(_ window: AXUIElement, kind: WindowActions.ResultKind, claimed: Bool,
+                       fallback: @escaping () -> Void) -> Bool {
+        guard !claimed else { return false }
+        if pendingLayout(window) { return true }
+        return kind == .created && layoutPlacement?(window, fallback) == true
+    }
+
     /// Route the actual notified element first. No desktop-wide window snapshot, ordering,
     /// activation or hide/show round trip is needed for a creation or restoration.
     @discardableResult private func dispatch(_ result: Result, at observed: TimeInterval, on display: CGDirectDisplayID,
                                              only expected: Action? = nil) -> Bool {
         guard enabled, let owner = NSRunningApplication(processIdentifier: result.pid),
-              let bundle = owner.bundleIdentifier, bundle != NotificationBannerAX.bundleID, !excluded(bundle) else { return false }
+              let bundle = owner.bundleIdentifier, bundle != ScreenshotThumbnail.bundleID, bundle != NotificationBannerAX.bundleID, !excluded(bundle) else { return false }
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
         let focused = result.kind == .focus && front == result.pid &&
             elementAttribute(applicationElement(result.pid), kAXFocusedWindowAttribute) == result.element
@@ -526,24 +557,33 @@ final class WindowFollowing {
             }
         }
         if action == nil {
-            guard withinApps, owner.activationPolicy == .regular, !owner.isHidden, result.kind != .focus,
+            guard owner.activationPolicy == .regular, result.kind != .focus,
                   result.kind != .restored || dock else { return false }
         }
         if action?.delivered.contains(result.element) == true { return true }
-        if let previous = presented[result.element], result.kind != .focus || (action?.started ?? .infinity) <= previous.time {
+        let lateClaim = action != nil && unclaimed.contains(result.element)
+        if let previous = presented[result.element], !lateClaim, result.kind != .focus || (action?.started ?? .infinity) <= previous.time {
             action?.delivered.insert(result.element)
             return true
         }
         let target = result.kind == .sheet ? parentWindow(of: result.element) : result.element
         guard let target else { return false }
-        if action == nil, layoutPlacement(target) {
+        if offerToLayout(target, kind: result.kind, claimed: action != nil, fallback: { [weak self] in
+            guard let self, self.enabled, self.withinApps, !owner.isTerminated, !owner.isHidden,
+                  owner.isActive || windowIsOnScreen(target, pid: result.pid), let screen = screenWithID(display) else { return }
+            _ = self.mover.move(target, to: screen, panels: true)
+        }) {
+            if result.kind == .created { unclaimed.insert(result.element) }
             presented[result.element] = (result.pid, observed)
             return true
         }
+        guard action != nil || (withinApps && !owner.isHidden) else { return false }
         let firstDisplay = action?.sourceDisplay ?? recent.first { $0.result.element == result.element }?.display ?? display
         guard let screen = screenWithID(firstDisplay),
               action != nil || owner.isActive || windowIsOnScreen(target, pid: result.pid),
               mover.move(target, to: screen, panels: true) else { return false }
+        if action == nil, result.kind == .created { unclaimed.insert(result.element) }
+        else { unclaimed.remove(result.element) }
         presented[result.element] = (result.pid, observed)
         action?.delivered.insert(result.element)
         return true

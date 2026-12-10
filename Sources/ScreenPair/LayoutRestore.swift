@@ -44,12 +44,22 @@ private func collect(_ apps: [(pid: pid_t, bundle: String, hidden: Bool)], displ
     return sample
 }
 
-/// Standard windows of one app with their signatures, read on demand for a new window.
-private func signatures(of pid: pid_t, bundle: String) -> [AXUIElement: WindowSignature] {
-    let windows = attribute(applicationElement(pid), kAXWindowsAttribute) as? [AXUIElement] ?? []
+/// Failure to enumerate a sibling leaves uniqueness unknown. Read all instances
+/// of the same bundle on the worker, including minimized and full-screen windows.
+private func signatures(of pids: [pid_t], bundle: String) -> [AXUIElement: WindowSignature]? {
     var result: [AXUIElement: WindowSignature] = [:]
-    for window in windows where attribute(window, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole {
-        result[window] = WindowSignature(bundle: bundle, title: attribute(window, kAXTitleAttribute) as? String, ordinal: result.count)
+    for pid in pids {
+        guard let windows = attribute(applicationElement(pid), kAXWindowsAttribute) as? [AXUIElement] else { return nil }
+        var ordinal = 0
+        for window in windows {
+            var values: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(window, [kAXSubroleAttribute, kAXTitleAttribute] as CFArray,
+                                                         [], &values) == .success, let attrs = values as? [AnyObject],
+                  attrs.count == 2, let role = attrs[0] as? String else { return nil }
+            guard role == kAXStandardWindowSubrole else { continue }
+            result[window] = WindowSignature(bundle: bundle, title: attrs[1] as? String, ordinal: ordinal)
+            ordinal += 1
+        }
     }
     return result
 }
@@ -59,13 +69,12 @@ private func signatures(of pid: pid_t, bundle: String) -> [AXUIElement: WindowSi
 /// (`LayoutArchive`, saved to Application Support). A user's operation always wins:
 /// window following decides first, and its moves claim the window here.
 final class LayoutRestore {
-    var sleeping = false { didSet { if sleeping { generation &+= 1; flush() } } }
+    var sleeping = false { didSet { if sleeping { generation &+= 1; deciding.removeAll(); flush() } } }
     private var memory = LayoutMemory<WindowHandle>()
     private let store: LayoutArchiveFile
     private var recordedSignatures: [WindowHandle: WindowSignature] = [:]
-    private var recordAfter: TimeInterval = 0
-    private var returned = false
-    private var fromArchive: Set<WindowHandle> = []
+    private var baselines: [WindowHandle: LayoutArchive] = [:]
+    private var deciding: [WindowHandle: UUID] = [:]
     private var lastDisplays: [Display] = []
     private var settleUntil: TimeInterval = 0
     private var timer: Timer?
@@ -95,10 +104,10 @@ final class LayoutRestore {
             // Pausing stops recording and placing. The saved archive stays.
             memory = LayoutMemory()
             recordedSignatures.removeAll()
+            deciding.removeAll()
+            baselines.removeAll()
             lastDisplays = []
             attempts = [:]
-            fromArchive = []
-            returned = false
             flush()
         }
     }
@@ -113,31 +122,53 @@ final class LayoutRestore {
 
     /// A new window that no user operation accounts for. Returns true when this window is
     /// being restored here, so that window following leaves it alone.
-    func placeNewWindow(_ window: AXUIElement) -> Bool {
+    func placeNewWindow(_ window: AXUIElement, fallback: @escaping () -> Void) -> Bool {
         guard timer != nil, !sleeping, let pid = processID(of: window) else { return false }
-        if isPending(window) { return true }
+        let displays = synchronizeTopology()
+        guard displays.count > 1 else { return false }
         let key = WindowHandle(pid: pid, element: window)
-        guard !fromArchive.contains(key), let app = NSRunningApplication(processIdentifier: pid),
-              app.activationPolicy == .regular, let bundle = app.bundleIdentifier,
-              let launched = app.launchDate, Date().timeIntervalSince(launched) < 20 else { return false }
-        // Only windows an app restores while it starts. Later windows follow the pointer.
-        let displays = DisplayTopology.screens.map(displayInfo)
-        guard displays.count > 1, store.archive.hasLayout(for: displays) else { return false }
-        let current = signatures(of: pid, bundle: bundle)
-        guard let frame = store.archive.places(for: current, on: displays)[window] else { return false }
-        fromArchive.insert(key)
-        return place(window, at: frame)
+        if memory.isPending(key) || deciding[key] != nil { return true }
+        guard let app = NSRunningApplication(processIdentifier: pid),
+              app.activationPolicy == .regular, let bundle = app.bundleIdentifier else { return false }
+        let baseline = baselines.removeValue(forKey: key) ?? store.archive.baseline(for: bundle, on: displays)
+        guard baseline.hasLayout(for: displays) else { return false }
+        let pids = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
+            .filter { $0.activationPolicy == .regular }.map(\.processIdentifier)
+        let token = UUID()
+        deciding[key] = token
+        worker.async { [weak self] in
+            let current = signatures(of: pids, bundle: bundle)
+            let record = current.flatMap { baseline.matches(for: $0, on: displays, at: Date())[window] }
+            DispatchQueue.main.async {
+                guard let self, self.deciding[key] == token else { return }
+                self.deciding.removeValue(forKey: key)
+                guard !app.isTerminated, displays == self.synchronizeTopology(), !self.memory.isPending(key) else { return }
+                guard let record, let screen = displays.first(where: { $0.id == record.screen.id }) else { fallback(); return }
+                self.generation &+= 1
+                self.recordedSignatures[key] = record.signature
+                if app.isHidden || attribute(window, kAXMinimizedAttribute) as? Bool == true {
+                    self.memory.deferPlacement(record.placement, for: key)
+                } else if !place(window, at: screen.restoring(record.frame, from: record.placement.display)) {
+                    fallback()
+                }
+            }
+        }
+        return true
     }
 
     func isPending(_ window: AXUIElement) -> Bool {
-        guard memory.hasPendingMoves, let pid = processID(of: window) else { return false }
-        return memory.isPending(WindowHandle(pid: pid, element: window))
+        guard memory.hasPendingMoves || !deciding.isEmpty, let pid = processID(of: window) else { return false }
+        let key = WindowHandle(pid: pid, element: window)
+        return memory.isPending(key) || deciding[key] != nil
     }
 
     /// A user's newer action takes precedence over a reconnect still waiting for this window.
     func claim(_ window: AXUIElement) {
-        guard let pid = processID(of: window) else { return }
+        guard timer != nil, !sleeping, synchronizeTopology().count > 1, let pid = processID(of: window) else { return }
+        generation &+= 1
         let key = WindowHandle(pid: pid, element: window)
+        deciding.removeValue(forKey: key)
+        baselines.removeValue(forKey: key)
         memory.finish(key)
         attempts.removeValue(forKey: key)
     }
@@ -145,28 +176,32 @@ final class LayoutRestore {
     func terminated(pid: pid_t) {
         generation &+= 1
         memory.forget { $0.pid == pid }
+        deciding = deciding.filter { $0.key.pid != pid }
+        baselines = baselines.filter { $0.key.pid != pid }
         recordedSignatures = recordedSignatures.filter { $0.key.pid != pid }
         attempts = attempts.filter { $0.key.pid != pid }
-        fromArchive = fromArchive.filter { $0.pid != pid }
+    }
+
+    private func synchronizeTopology() -> [Display] {
+        let displays = DisplayTopology.screens.map(displayInfo)
+        guard !displays.isEmpty, displays != lastDisplays else { return displays }
+        if !lastDisplays.isEmpty {
+            generation &+= 1
+            settleUntil = ProcessInfo.processInfo.systemUptime + 1.5
+        }
+        deciding.removeAll()
+        baselines.removeAll()
+        recordedSignatures.removeAll()
+        attempts.removeAll()
+        lastDisplays = displays
+        _ = memory.observe(displays: displays, windows: [:], settled: false)
+        return displays
     }
 
     private func sample() {
         guard !sleeping, timer != nil else { return }
-        let displays = DisplayTopology.screens.map(displayInfo)
-        guard !displays.isEmpty else { return }
+        let displays = synchronizeTopology()
         let now = ProcessInfo.processInfo.systemUptime
-        if displays != lastDisplays {
-            if !lastDisplays.isEmpty { generation &+= 1; settleUntil = now + 1.5 }
-            // Windows that were not tracked before the display came back (their app or
-            // ScreenPair restarted meanwhile) may still be known to the archive.
-            if !lastDisplays.isEmpty, displays.count > 1, !Set(displays.map(\.id)).subtracting(lastDisplays.map(\.id)).isEmpty,
-               store.archive.hasLayout(for: displays) { returned = true }
-            // Do not record the arrangement macOS leaves right after a change.
-            recordedSignatures.removeAll()
-            recordAfter = now + 8
-            lastDisplays = displays
-            _ = memory.observe(displays: displays, windows: [:], settled: false)
-        }
         // Keep the frozen extended layout across single-display operation; only an
         // extended desktop can sample AX windows or apply a saved placement.
         guard displays.count > 1, !inFlight, now >= settleUntil else { return }
@@ -192,10 +227,16 @@ final class LayoutRestore {
                 guard epoch == self.generation, displays == DisplayTopology.screens.map(displayInfo) else { return }
                 if !destroyed.isEmpty {
                     self.memory.forget { destroyed.contains($0) }
-                    for key in destroyed { self.recordedSignatures.removeValue(forKey: key) }
+                    for key in destroyed {
+                        self.recordedSignatures.removeValue(forKey: key)
+                        self.baselines.removeValue(forKey: key)
+                        self.deciding.removeValue(forKey: key)
+                    }
                 }
+                let records = self.memory.awaitingArchive
+                    ? self.store.archive.matches(for: result.signatures, on: displays, at: Date()) : [:]
                 let moves = self.memory.observe(displays: displays, windows: result.placements,
-                                                settled: true, unavailable: result.unavailable)
+                                                settled: true, unavailable: result.unavailable, archived: records.mapValues(\.placement))
                 for (key, frame) in moves {
                     _ = place(key.element, at: frame)
                     if self.attempts[key, default: 0] >= 2 {
@@ -203,20 +244,20 @@ final class LayoutRestore {
                         self.attempts.removeValue(forKey: key)
                     } else { self.attempts[key, default: 0] += 1 }
                 }
-                if self.returned {
-                    self.returned = false
-                    let untracked = result.signatures.filter { self.memory.isPending($0.key) == false && moves[$0.key] == nil }
-                    for (key, frame) in self.store.archive.places(for: untracked, on: displays) where !result.unavailable.contains(key) {
-                        self.fromArchive.insert(key)
-                        _ = place(key.element, at: frame)
-                    }
+                // The sample contains pre-move frames. Only untouched, visible windows can be recorded.
+                let visible = result.placements.filter {
+                    !result.unavailable.contains($0.key) && !self.memory.isPending($0.key) && self.deciding[$0.key] == nil && moves[$0.key] == nil
                 }
-                // Record only a settled desktop, and never a window still waiting to be restored.
-                guard moves.isEmpty, ProcessInfo.processInfo.systemUptime >= self.recordAfter else { return }
-                let visible = result.placements.filter { !result.unavailable.contains($0.key) && !self.memory.isPending($0.key) }
                 var previous: [WindowSignature] = []
+                var originals: [String: LayoutArchive] = [:]
                 let windows = visible.compactMap { key, placement -> (WindowSignature, WindowPlacement)? in
                     guard let signature = result.signatures[key] else { return nil }
+                    if self.recordedSignatures[key] == nil {
+                        if originals[signature.bundle] == nil {
+                            originals[signature.bundle] = self.store.archive.baseline(for: signature.bundle, on: displays)
+                        }
+                        self.baselines[key] = originals[signature.bundle]
+                    }
                     if let old = self.recordedSignatures.updateValue(signature, forKey: key), old.title != signature.title {
                         previous.append(old)
                     }

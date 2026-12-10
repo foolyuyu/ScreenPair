@@ -57,6 +57,17 @@ public struct LayoutArchive: Codable, Equatable {
 
     public func hasLayout(for displays: [Display]) -> Bool { !(desktops[Self.key(displays)] ?? []).isEmpty }
 
+    /// Keep just this app's earlier records while a newly seen AX window awaits
+    /// its creation event. Its first sample must never become its own restore target.
+    public func baseline(for bundle: String, on displays: [Display]) -> LayoutArchive {
+        var result = LayoutArchive()
+        let key = Self.key(displays)
+        if let records = desktops[key] {
+            result.desktops[key] = records.filter { $0.signature.bundle == bundle }
+        }
+        return result
+    }
+
     /// Merge the observed windows. A closed document or an unavailable sibling keeps
     /// its last placement. An AX window whose title changed can retire its old signature.
     @discardableResult

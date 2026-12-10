@@ -14,6 +14,9 @@ public struct LayoutMemory<WindowID: Hashable> {
     private var saved: [Set<String>: [WindowID: WindowPlacement]] = [:]
     private var pending: [WindowID: WindowPlacement] = [:]
 
+    public private(set) var awaitingArchive = false
+    private var claimed = Set<WindowID>()
+
     public init() {}
     public var hasPendingMoves: Bool { !pending.isEmpty }
     public func isPending(_ key: WindowID) -> Bool { pending[key] != nil }
@@ -28,19 +31,27 @@ public struct LayoutMemory<WindowID: Hashable> {
     /// On removal, freeze both the departing display and its companions. Only a return to
     /// that display set consumes the snapshot. In-between arrangements stay independent.
     public mutating func observe(displays: [Display], windows: [WindowID: WindowPlacement],
-                                 settled: Bool, unavailable: Set<WindowID> = []) -> [WindowID: CGRect] {
+                                 settled: Bool, unavailable: Set<WindowID> = [],
+                                 archived: [WindowID: WindowPlacement] = [:]) -> [WindowID: CGRect] {
         let present = Set(displays.map(\.id))
         guard !present.isEmpty else { return [:] }
         if present != connected {
-            if !connected.subtracting(present).isEmpty && !recent.isEmpty {
+            if connected.count > 1, !connected.subtracting(present).isEmpty, !recent.isEmpty || !pending.isEmpty {
                 saved[connected] = recent.merging(pending) { _, original in original }
             }
             let isReturn = !present.subtracting(connected).isEmpty
             pending = isReturn ? saved.removeValue(forKey: present) ?? [:] : [:]
+            awaitingArchive = !connected.isEmpty && isReturn && present.count > 1
+            claimed.removeAll()
             connected = present
             recent = [:]
         }
-        guard settled else { return [:] }
+        guard settled, connected.count > 1 else { return [:] }
+        if awaitingArchive {
+            pending.merge(archived.filter { !claimed.contains($0.key) }) { original, _ in original }
+            awaitingArchive = false
+            claimed.removeAll()
+        }
         var moves: [WindowID: CGRect] = [:]
         for (key, original) in pending {
             guard !unavailable.contains(key), let current = windows[key],
@@ -55,11 +66,17 @@ public struct LayoutMemory<WindowID: Hashable> {
         return moves
     }
 
+    public mutating func deferPlacement(_ placement: WindowPlacement, for key: WindowID) {
+        pending[key] = placement
+    }
+
     public mutating func finish(_ key: WindowID) {
+        if awaitingArchive { claimed.insert(key) }
         pending.removeValue(forKey: key)
     }
 
     public mutating func forget(where matches: (WindowID) -> Bool) {
+        claimed = claimed.filter { !matches($0) }
         pending = pending.filter { !matches($0.key) }
         recent = recent.filter { !matches($0.key) }
         for topology in Array(saved.keys) {

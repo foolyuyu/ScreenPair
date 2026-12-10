@@ -68,7 +68,6 @@ import ServiceManagement
         brightness.start { [weak self] in self?.interaction.screen }
         finder.didPlace = { [weak self] window in self?.layout.claim(window) }
         following.pendingLayout = { [weak self] window in self?.layout.isPending(window) == true }
-        following.layoutPlacement = { [weak self] window in self?.layout.placeNewWindow(window) == true }
         interaction.screenshotKey = { [weak self] in self?.thumbnail.keyDown($0, flags: $1) }
         interaction.inputBegan = { [weak self] click in self?.following.newInput(at: click.timestamp) }
         interaction.began = { [weak self] click in self?.following.begin(click) ?? false }
@@ -131,8 +130,11 @@ import ServiceManagement
         following.dock = prefs.bool(forKey: Key.dock)
         following.withinApps = prefs.bool(forKey: Key.within)
         following.fromFinder = prefs.bool(forKey: Key.finder)
-        following.setMonitoring(windowsOn && desktop.isExtended && (following.dock || following.withinApps || following.fromFinder || following.followAppSwitch))
-        if !sleeping { layout.enable(windowsOn && prefs.bool(forKey: Key.restore)) }
+        let remembersLayout = windowsOn && prefs.bool(forKey: Key.restore)
+        if !sleeping { layout.enable(remembersLayout) }
+        following.layoutPlacement = remembersLayout ? { [weak self] in self?.layout.placeNewWindow($0, fallback: $1) == true } : nil
+        following.setMonitoring(windowsOn && desktop.isExtended &&
+            (remembersLayout || following.dock || following.withinApps || following.fromFinder || following.followAppSwitch))
         thumbnail.enable(screenshotsOn)
         let windowStatus: String
         if !desktop.isExtended { windowStatus = "系统默认" }
@@ -159,6 +161,7 @@ import ServiceManagement
         updates.dismiss()
         banners.stop()
         thumbnail.enable(false)
+        layout.enable(false)
         layout.flush()
         interaction.stop()
         following.setMonitoring(false)
