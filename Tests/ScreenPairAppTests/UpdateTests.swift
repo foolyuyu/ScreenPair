@@ -60,7 +60,7 @@ final class UpdateTests: XCTestCase {
         XCTAssertTrue(["暂停窗口跟随", "恢复窗口跟随"].contains(windows.last ?? ""))
         let settings = try XCTUnwrap(entries[1].submenu)
         XCTAssertEqual(settings.items.filter { !$0.isSeparatorItem }.map(\.title),
-                       ["窗口跟随规则", "排除应用", "通知跟随指针", "截图缩略图跟随指针", "外接屏亮度", "权限", "登录时打开"])
+                       ["窗口跟随规则", "通知跟随指针", "截图缩略图跟随指针", "外接屏亮度", "权限", "登录时打开"])
         let brightness = try XCTUnwrap(settings.item(withTitle: "外接屏亮度")?.submenu)
         XCTAssertEqual(brightness.items.map(\.title), [BrightnessFeature.supported ? "设置映射…" : "需要 Apple Silicon"])
         XCTAssertEqual(brightness.items.first?.isEnabled, BrightnessFeature.supported)

@@ -20,6 +20,8 @@ final class WindowFollowing {
     var fromFinder = true
     var followAppSwitch = false
     var pendingLayout: (AXUIElement) -> Bool = { _ in false }
+    /// Offered every new window no operation accounts for, before it follows the pointer.
+    var layoutPlacement: (AXUIElement) -> Bool = { _ in false }
     private var enabled = false
     private var recent: [(result: Result, time: TimeInterval, display: CGDirectDisplayID)] = []
     private var retry: DispatchWorkItem?
@@ -36,7 +38,8 @@ final class WindowFollowing {
     private var dialogOrigin: DialogOrigin?
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
-    init(mover: WindowMover, excluded: @escaping (String) -> Bool, interaction: InteractionDisplay = InteractionDisplay(),
+    /// `excluded` only narrows following to fixture apps in tests.
+    init(mover: WindowMover, excluded: @escaping (String) -> Bool = { _ in false }, interaction: InteractionDisplay = InteractionDisplay(),
          selectedWindow: @escaping () -> (NSRunningApplication, AXUIElement?)? = {
              guard let app = NSWorkspace.shared.frontmostApplication, app.activationPolicy == .regular else { return nil }
              return (app, elementAttribute(applicationElement(app.processIdentifier), kAXFocusedWindowAttribute))
@@ -533,7 +536,7 @@ final class WindowFollowing {
         }
         let target = result.kind == .sheet ? parentWindow(of: result.element) : result.element
         guard let target else { return false }
-        if action == nil, pendingLayout(target) {
+        if action == nil, layoutPlacement(target) {
             presented[result.element] = (result.pid, observed)
             return true
         }
