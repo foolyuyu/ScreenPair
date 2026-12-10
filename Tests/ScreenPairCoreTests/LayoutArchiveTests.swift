@@ -75,6 +75,17 @@ final class LayoutArchiveTests: XCTestCase {
         XCTAssertTrue(archive.record([(sig("mail", "Inbox"), at(1250, b))], on: [a, b], at: start.addingTimeInterval(120)))
     }
 
+    func testIdleWindowKeepsThirtyDaysFromItsActualLastObservation() {
+        var archive = saved()
+        let lastSeen = start.addingTimeInterval(23 * 3600)
+        XCTAssertFalse(archive.record([(sig("notes", "Notes"), at(1500, b))], on: [a, b], at: lastSeen))
+        archive.prune(at: start.addingTimeInterval(LayoutArchive.lifetime))
+        XCTAssertEqual(archive.matches(for: [1: sig("notes", "Notes")], on: [a, b],
+                                       at: start.addingTimeInterval(LayoutArchive.lifetime))[1]?.seen, lastSeen)
+        archive.prune(at: lastSeen.addingTimeInterval(LayoutArchive.lifetime))
+        XCTAssertFalse(archive.hasLayout(for: [a, b]))
+    }
+
     func testExpiredRecordsCannotPlaceBeforeTheFirstSample() {
         let expired = start.addingTimeInterval(LayoutArchive.lifetime)
         XCTAssertTrue(saved().matches(for: [1: sig("notes", "Notes")], on: [a, b], at: expired).isEmpty)
@@ -93,6 +104,16 @@ final class LayoutArchiveTests: XCTestCase {
         let json = String(decoding: try archive.encoded(), as: UTF8.self).replacingOccurrences(of: #""ordinal":2,"#, with: "")
         let oldArchive = LayoutArchive(data: Data(json.utf8))
         XCTAssertNotNil(oldArchive.matches(for: [1: sig("docs", "renamed")], on: [a, b], at: start)[1])
+    }
+
+    func testMissingAXTitleCanOnlyUseASingletonRecord() {
+        let unnamed = sig("docs", nil)
+        var archive = LayoutArchive()
+        archive.record([(unnamed, at(1100, b)), (sig("docs", "Notes"), at(120, a))], on: [a, b], at: start)
+        XCTAssertNil(archive.matches(for: [1: unnamed], on: [a, b], at: start)[1])
+        var single = LayoutArchive()
+        single.record([(unnamed, at(1100, b))], on: [a, b], at: start)
+        XCTAssertEqual(single.matches(for: [1: unnamed], on: [a, b], at: start)[1]?.frame, at(1100, b).frame)
     }
 
     func testPartialObservationAndRenamePreserveAbsentSibling() {

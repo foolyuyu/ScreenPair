@@ -7,6 +7,8 @@ public struct WindowSignature: Codable, Hashable {
     public let title: String
     /// Zero-based position among AX standard windows. Older files omitted this field.
     public let ordinal: Int?
+    private static let emptyTitle = WindowSignature(bundle: "", title: nil).title
+    fileprivate var hasTitle: Bool { title != Self.emptyTitle }
 
     public init(bundle: String, title: String?, ordinal: Int = 0) {
         self.bundle = bundle
@@ -74,12 +76,15 @@ public struct LayoutArchive: Codable, Equatable {
     public mutating func record(_ windows: [(WindowSignature, WindowPlacement)], on displays: [Display],
                                 at now: Date, replacing previous: [WindowSignature] = []) -> Bool {
         guard Set(displays.map(\.id)).count > 1 else { return false }
-        let before = self
+        var changed = false
         let key = Self.key(displays)
         var remaining = desktops[key] ?? []
         for signature in previous {
             let matches = remaining.indices.filter { remaining[$0].signature == signature }
-            if matches.count == 1 { remaining.remove(at: matches[0]) }
+            if matches.count == 1 {
+                remaining.remove(at: matches[0])
+                changed = true
+            }
         }
         var updated: [ArchivedWindow] = []
         let known = Set(remaining.map(\.signature))
@@ -96,15 +101,15 @@ public struct LayoutArchive: Codable, Equatable {
                 ?? candidates.first
             let old = index.map { remaining.remove(at: $0) }
             let unchanged = old?.signature == signature && old?.frame == placement.frame && old?.screen == screen
-            let seen = old.flatMap { unchanged && now.timeIntervalSince($0.seen) < 86400 ? $0.seen : nil } ?? now
-            updated.append(ArchivedWindow(signature: signature, frame: placement.frame, screen: screen, seen: seen))
+            if !unchanged { changed = true }
+            updated.append(ArchivedWindow(signature: signature, frame: placement.frame, screen: screen, seen: now))
         }
-        desktops[key] = (remaining + updated).sorted {
+        let entries = (remaining + updated).sorted {
             ($0.signature.bundle, $0.signature.title, $0.signature.ordinal ?? -1, $0.frame.minX, $0.frame.minY) <
             ($1.signature.bundle, $1.signature.title, $1.signature.ordinal ?? -1, $1.frame.minX, $1.frame.minY)
         }
-        prune(at: now)
-        return self != before
+        desktops[key] = entries.isEmpty ? nil : entries
+        return prune(at: now) || changed
     }
 
     @discardableResult
@@ -125,7 +130,7 @@ public struct LayoutArchive: Codable, Equatable {
         for (bundle, current) in Dictionary(grouping: windows, by: { $0.value.bundle }) {
             let records = entries.filter { $0.signature.bundle == bundle }
             for (id, signature) in current {
-                let sameTitle = records.filter { $0.signature.title == signature.title }
+                let sameTitle = signature.hasTitle ? records.filter { $0.signature.title == signature.title } : []
                 if sameTitle.count == 1, current.filter({ $0.value.title == signature.title }).count == 1 {
                     result[id] = sameTitle[0]
                 } else if sameTitle.isEmpty, current.count == 1, records.count == 1,

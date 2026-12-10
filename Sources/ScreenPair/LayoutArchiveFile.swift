@@ -9,9 +9,11 @@ final class LayoutArchiveFile {
     private var scheduled: DispatchWorkItem?
     private var dirty = false
     private var nextPrune: Date
+    private var lastWrite: Date
 
     init(url: URL?, now: Date = Date()) {
         self.url = url
+        lastWrite = now
         nextPrune = now
         archive = LayoutArchive(data: url.flatMap { try? Data(contentsOf: $0) })
         pruneIfDue(at: now)
@@ -25,7 +27,10 @@ final class LayoutArchiveFile {
 
     func record(_ windows: [(WindowSignature, WindowPlacement)], on displays: [Display],
                 replacing previous: [WindowSignature] = [], at now: Date = Date()) {
-        if archive.record(windows, on: displays, at: now, replacing: previous) { changed() }
+        guard Set(displays.map(\.id)).count > 1 else { return }
+        let layoutChanged = archive.record(windows, on: displays, at: now, replacing: previous)
+        if !windows.isEmpty { dirty = true } // Also flush the exact last-seen dates before sleep/exit.
+        if layoutChanged || (dirty && now.timeIntervalSince(lastWrite) >= 86400) { changed() }
     }
 
     private func changed() {
@@ -43,6 +48,7 @@ final class LayoutArchiveFile {
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try archive.encoded().write(to: url, options: .atomic)
+            lastWrite = Date()
             dirty = false
         } catch {
             NSLog("ScreenPair 布局记忆未能保存 %@", error.localizedDescription)
