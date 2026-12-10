@@ -8,10 +8,18 @@ final class LayoutArchiveFile {
     private let url: URL?
     private var scheduled: DispatchWorkItem?
     private var dirty = false
+    private var nextPrune: Date
 
     init(url: URL?, now: Date = Date()) {
         self.url = url
+        nextPrune = now
         archive = LayoutArchive(data: url.flatMap { try? Data(contentsOf: $0) })
+        pruneIfDue(at: now)
+    }
+
+    func pruneIfDue(at now: Date = Date()) {
+        guard now >= nextPrune else { return }
+        nextPrune = now.addingTimeInterval(3600)
         if archive.prune(at: now) { changed() }
     }
 

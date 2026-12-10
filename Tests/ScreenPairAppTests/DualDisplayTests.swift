@@ -52,6 +52,36 @@ final class DualDisplayTests: XCTestCase {
         }
     }
 
+    @MainActor func testNativeAXGeometryNotificationsFollowTheFixtureWindowAndStopWhenDisabled() async throws {
+        guard ProcessInfo.processInfo.environment["SCREENPAIR_FIXTURE"] != nil, AXIsProcessTrusted() else {
+            throw XCTSkip("Opt-in test requires Accessibility permission")
+        }
+        let fixture = try await startFixture(requiresTwo: false)
+        defer { fixture.process.terminate() }
+        let pid = fixture.process.processIdentifier
+        let window = try XCTUnwrap(namedWindow("ScreenPair test 0", in: applicationElement(pid)))
+        let original = try XCTUnwrap(windowFrame(window))
+        let events = WindowEvents()
+        events.watch(pid)
+        defer { events.stop() }
+        var deliveries = 0
+        events.geometryChanged = { owner, changed in
+            if owner == pid, changed == window { deliveries += 1 }
+        }
+        XCTAssertTrue(setPosition(window, to: original.offsetBy(dx: 12, dy: 8).origin))
+        let _: Bool = try await waitFor("fixture AXMoved") { deliveries > 0 ? true : nil }
+        let moved = deliveries
+        var size = CGSize(width: original.width + 30, height: original.height + 20)
+        let value = try XCTUnwrap(AXValueCreate(.cgSize, &size))
+        XCTAssertEqual(AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, value), .success)
+        let _: Bool = try await waitFor("fixture AXResized") { deliveries > moved ? true : nil }
+        events.geometryChanged = nil
+        let stopped = deliveries
+        XCTAssertTrue(setPosition(window, to: original.origin))
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(deliveries, stopped)
+    }
+
     @MainActor func testActualWindowMoveAndUndo() async throws {
         guard ProcessInfo.processInfo.environment["SCREENPAIR_FIXTURE"] != nil, AXIsProcessTrusted() else {
             throw XCTSkip("Opt-in test requires Accessibility permission")

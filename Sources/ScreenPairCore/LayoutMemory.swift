@@ -32,7 +32,7 @@ public struct LayoutMemory<WindowID: Hashable> {
     /// that display set consumes the snapshot. In-between arrangements stay independent.
     public mutating func observe(displays: [Display], windows: [WindowID: WindowPlacement],
                                  settled: Bool, unavailable: Set<WindowID> = [],
-                                 archived: [WindowID: WindowPlacement] = [:]) -> [WindowID: CGRect] {
+                                 archived: [WindowID: WindowPlacement] = [:], archiveComplete: Bool = true) -> [WindowID: CGRect] {
         let present = Set(displays.map(\.id))
         guard !present.isEmpty else { return [:] }
         if present != connected {
@@ -49,8 +49,12 @@ public struct LayoutMemory<WindowID: Hashable> {
         guard settled, connected.count > 1 else { return [:] }
         if awaitingArchive {
             pending.merge(archived.filter { !claimed.contains($0.key) }) { original, _ in original }
-            awaitingArchive = false
-            claimed.removeAll()
+            // A busy app may need another enumeration. Keep identity matches and
+            // intervening user claims ahead of those later archive results as well.
+            if archiveComplete {
+                awaitingArchive = false
+                claimed.removeAll()
+            } else { claimed.formUnion(pending.keys) }
         }
         var moves: [WindowID: CGRect] = [:]
         for (key, original) in pending {
@@ -64,6 +68,12 @@ public struct LayoutMemory<WindowID: Hashable> {
             recent[key] = placement
         }
         return moves
+    }
+
+    /// An individual AX move/resize must not consume another app's pending reconnect.
+    public mutating func record(_ placement: WindowPlacement, for key: WindowID) {
+        guard connected.count > 1, connected.contains(placement.display.id), !isPending(key) else { return }
+        recent[key] = placement
     }
 
     public mutating func deferPlacement(_ placement: WindowPlacement, for key: WindowID) {

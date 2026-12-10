@@ -99,6 +99,19 @@ extension LayoutMemoryTests {
         XCTAssertEqual(memory.observe(displays: [a, b], windows: current, settled: true), [4: placement(1450, b).frame])
     }
 
+    func testSlowReconnectEnumerationCannotOverrideIdentityOrNewerClaims() {
+        var memory = unplug()
+        let current = [1: placement(100, a), 2: placement(220, a), 3: placement(320, a)]
+        _ = memory.observe(displays: [a, b], windows: current, settled: true, archiveComplete: false)
+        memory.finish(2)
+        memory.record(placement(350, a), for: 3)
+        XCTAssertTrue(memory.awaitingArchive)
+        let disk = [1: placement(1100, b), 2: placement(1300, b), 3: placement(1500, b)]
+        XCTAssertEqual(memory.observe(displays: [a, b], windows: current, settled: true, archived: disk),
+                       [3: placement(1500, b).frame])
+        XCTAssertFalse(memory.awaitingArchive)
+    }
+
     func testSecondDisconnectDuringRestoreKeepsTheOriginalTargets() {
         var memory = unplug()
         _ = memory.observe(displays: [a, b], windows: [:], settled: false)

@@ -22,6 +22,10 @@ final class WindowFollowing {
     var pendingLayout: (AXUIElement) -> Bool = { _ in false }
     /// Offered every new window no operation accounts for, before it follows the pointer.
     var layoutPlacement: ((AXUIElement, @escaping () -> Void) -> Bool)?
+    var geometryChanged: ((pid_t, AXUIElement) -> Void)? {
+        get { events.geometryChanged }
+        set { events.geometryChanged = newValue }
+    }
     private var monitoringSince = Date.distantFuture
     private var enabled = false
     private var recent: [(result: Result, time: TimeInterval, display: CGDirectDisplayID)] = []

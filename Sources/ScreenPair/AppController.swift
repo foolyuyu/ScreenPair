@@ -132,6 +132,7 @@ import ServiceManagement
         following.fromFinder = prefs.bool(forKey: Key.finder)
         let remembersLayout = windowsOn && prefs.bool(forKey: Key.restore)
         if !sleeping { layout.enable(remembersLayout) }
+        following.geometryChanged = remembersLayout ? { [weak self] in self?.layout.geometryChanged(pid: $0, window: $1) } : nil
         following.layoutPlacement = remembersLayout ? { [weak self] in self?.layout.placeNewWindow($0, fallback: $1) == true } : nil
         following.setMonitoring(windowsOn && desktop.isExtended &&
             (remembersLayout || following.dock || following.withinApps || following.fromFinder || following.followAppSwitch))

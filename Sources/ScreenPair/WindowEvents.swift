@@ -7,6 +7,26 @@ final class WindowEvents {
     private(set) var minimized = Set<AXUIElement>()
     var received: ((pid_t, AXUIElement, String) -> Void)?
 
+    private let geometryNames = [kAXMovedNotification, kAXResizedNotification]
+    var geometryChanged: ((pid_t, AXUIElement) -> Void)? {
+        didSet {
+            guard (oldValue == nil) != (geometryChanged == nil) else { return }
+            for (pid, observer) in observers { configureGeometry(observer, app: applicationElement(pid)) }
+        }
+    }
+
+    @discardableResult private func configureGeometry(_ observer: AXObserver, app: AXUIElement) -> Bool {
+        var subscribed = false
+        for name in geometryNames {
+            if geometryChanged != nil {
+                if AXObserverAddNotification(observer, app, name as CFString, Unmanaged.passUnretained(self).toOpaque()) == .success {
+                    subscribed = true
+                }
+            } else { AXObserverRemoveNotification(observer, app, name as CFString) }
+        }
+        return subscribed
+    }
+
     func watches(_ pid: pid_t) -> Bool { observers[pid] != nil }
 
     func watch(_ pid: pid_t) {
@@ -17,6 +37,10 @@ final class WindowEvents {
             let owner = Unmanaged<WindowEvents>.fromOpaque(context).takeUnretainedValue()
             // A destroyed element may no longer answer AXUIElementGetPid.
             guard let pid = processID(of: element) ?? owner.observers.first(where: { $0.value === observer })?.key else { return }
+            if owner.geometryNames.contains(notification as String) {
+                owner.geometryChanged?(pid, element)
+                return
+            }
             switch notification as String {
             case kAXWindowMiniaturizedNotification: owner.minimized.insert(element)
             case kAXWindowDeminiaturizedNotification, kAXUIElementDestroyedNotification: owner.minimized.remove(element)
@@ -33,6 +57,7 @@ final class WindowEvents {
                      kAXMenuOpenedNotification, kAXMenuClosedNotification, kAXMenuItemSelectedNotification] {
             if AXObserverAddNotification(observer, app, name as CFString, context) == .success { subscribed = true }
         }
+        if geometryChanged != nil, configureGeometry(observer, app: app) { subscribed = true }
         guard subscribed else { return }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         observers[pid] = observer
@@ -53,6 +78,8 @@ final class WindowEvents {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         }
     }
+
+    deinit { stop() }
 
     func stop() {
         minimized.removeAll()

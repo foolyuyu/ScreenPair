@@ -25,5 +25,8 @@ final class LayoutArchiveFileTests: XCTestCase {
         let expired = LayoutArchiveFile(url: url, now: now.addingTimeInterval(LayoutArchive.lifetime))
         expired.flush()
         XCTAssertFalse(LayoutArchive(data: try Data(contentsOf: url)).hasLayout(for: [a, b]))
+        // Maintenance also runs on a single display and while recording is paused.
+        store.pruneIfDue(at: now.addingTimeInterval(LayoutArchive.lifetime))
+        XCTAssertFalse(store.archive.hasLayout(for: [a, b]))
     }
 }

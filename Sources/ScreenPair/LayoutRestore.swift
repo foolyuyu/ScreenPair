@@ -13,32 +13,47 @@ private struct Sample {
     var placements: [WindowHandle: WindowPlacement] = [:]
     var signatures: [WindowHandle: WindowSignature] = [:]
     var unavailable: Set<WindowHandle> = []
+    var incompleteBundles = Set<String>()
 }
 
-// Batch attributes per window on a serial background queue. Busy apps cannot block the menu bar.
-private func collect(_ apps: [(pid: pid_t, bundle: String, hidden: Bool)], displays: [Display]) -> Sample {
-    let names = [kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXMinimizedAttribute, "AXFullScreen", kAXTitleAttribute] as CFArray
+private typealias LayoutApp = (pid: pid_t, bundle: String, hidden: Bool)
+private let layoutAttributes = [kAXSubroleAttribute, kAXPositionAttribute, kAXSizeAttribute,
+                                kAXMinimizedAttribute, "AXFullScreen", kAXTitleAttribute] as CFArray
+
+/// Returns true for standard windows, including those that cannot be moved now.
+private func readWindow(_ window: AXUIElement, app: LayoutApp, ordinal: Int, displays: [Display], into sample: inout Sample) -> Bool {
+    AXUIElementSetMessagingTimeout(window, 0.15)
+    var values: CFArray?
+    guard AXUIElementCopyMultipleAttributeValues(window, layoutAttributes, [], &values) == .success,
+          let attrs = values as? [AnyObject], attrs.count == 6, let role = attrs[0] as? String else {
+        sample.incompleteBundles.insert(app.bundle)
+        return false
+    }
+    guard role == kAXStandardWindowSubrole else { return false }
+    let key = WindowHandle(pid: app.pid, element: window)
+    sample.signatures[key] = WindowSignature(bundle: app.bundle, title: attrs[5] as? String, ordinal: ordinal)
+    guard attrs[4] as? Bool != true,
+          CFGetTypeID(attrs[1]) == AXValueGetTypeID(), CFGetTypeID(attrs[2]) == AXValueGetTypeID() else { return true }
+    var point = CGPoint.zero, size = CGSize.zero
+    guard AXValueGetValue(attrs[1] as! AXValue, .cgPoint, &point), AXValueGetValue(attrs[2] as! AXValue, .cgSize, &size),
+          size.width > 0, size.height > 0 else { return true }
+    let frame = CGRect(origin: point, size: size)
+    guard let screen = Display.containingMost(of: frame, in: displays) else { return true }
+    sample.placements[key] = WindowPlacement(frame: frame, display: screen)
+    if app.hidden || attrs[3] as? Bool == true { sample.unavailable.insert(key) }
+    return true
+}
+
+private func collect(_ apps: [LayoutApp], displays: [Display]) -> Sample {
     var sample = Sample()
     for app in apps {
-        guard let windows = attribute(applicationElement(app.pid), kAXWindowsAttribute) as? [AXUIElement] else { continue }
+        guard let windows = attribute(applicationElement(app.pid), kAXWindowsAttribute) as? [AXUIElement] else {
+            sample.incompleteBundles.insert(app.bundle)
+            continue
+        }
         var ordinal = 0
         for window in windows {
-            AXUIElementSetMessagingTimeout(window, 0.15)
-            var values: CFArray?
-            guard AXUIElementCopyMultipleAttributeValues(window, names, [], &values) == .success,
-                  let attrs = values as? [AnyObject], attrs.count == 6,
-                  attrs[0] as? String == kAXStandardWindowSubrole else { continue }
-            let key = WindowHandle(pid: app.pid, element: window)
-            sample.signatures[key] = WindowSignature(bundle: app.bundle, title: attrs[5] as? String, ordinal: ordinal)
-            ordinal += 1
-            guard attrs[4] as? Bool != true,
-                  CFGetTypeID(attrs[1]) == AXValueGetTypeID(), CFGetTypeID(attrs[2]) == AXValueGetTypeID() else { continue }
-            var point = CGPoint.zero, size = CGSize.zero
-            guard AXValueGetValue(attrs[1] as! AXValue, .cgPoint, &point), AXValueGetValue(attrs[2] as! AXValue, .cgSize, &size) else { continue }
-            let frame = CGRect(origin: point, size: size)
-            guard let screen = Display.containingMost(of: frame, in: displays) else { continue }
-            sample.placements[key] = WindowPlacement(frame: frame, display: screen)
-            if app.hidden || attrs[3] as? Bool == true { sample.unavailable.insert(key) }
+            if readWindow(window, app: app, ordinal: ordinal, displays: displays, into: &sample) { ordinal += 1 }
         }
     }
     return sample
@@ -69,11 +84,13 @@ private func signatures(of pids: [pid_t], bundle: String) -> [AXUIElement: Windo
 /// (`LayoutArchive`, saved to Application Support). A user's operation always wins:
 /// window following decides first, and its moves claim the window here.
 final class LayoutRestore {
-    var sleeping = false { didSet { if sleeping { generation &+= 1; deciding.removeAll(); flush() } } }
+    var sleeping = false { didSet { if sleeping { generation &+= 1; geometry.cancel(); deciding.removeAll(); flush() } } }
     private var memory = LayoutMemory<WindowHandle>()
+    private let geometry = LayoutGeometryUpdates<WindowHandle, Sample>()
     private let store: LayoutArchiveFile
     private var recordedSignatures: [WindowHandle: WindowSignature] = [:]
     private var baselines: [WindowHandle: LayoutArchive] = [:]
+    private var retryBundles: Set<String>?
     private var deciding: [WindowHandle: UUID] = [:]
     private var lastDisplays: [Display] = []
     private var settleUntil: TimeInterval = 0
@@ -91,6 +108,7 @@ final class LayoutRestore {
     func flush() { store.flush() }
 
     func enable(_ on: Bool) {
+        store.pruneIfDue()
         if on && timer == nil {
             let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.sample() }
             timer.tolerance = 0.4
@@ -99,6 +117,7 @@ final class LayoutRestore {
             sample()
         } else if !on && timer != nil {
             generation &+= 1
+            geometry.cancel()
             timer?.invalidate()
             timer = nil
             // Pausing stops recording and placing. The saved archive stays.
@@ -106,6 +125,7 @@ final class LayoutRestore {
             recordedSignatures.removeAll()
             deciding.removeAll()
             baselines.removeAll()
+            retryBundles = nil
             lastDisplays = []
             attempts = [:]
             flush()
@@ -115,6 +135,7 @@ final class LayoutRestore {
     func topologyChanged() {
         guard timer != nil else { return }
         generation &+= 1
+        geometry.cancel()
         settleUntil = ProcessInfo.processInfo.systemUptime + 1.5
         attempts = [:]
         sample()
@@ -167,6 +188,7 @@ final class LayoutRestore {
         guard timer != nil, !sleeping, synchronizeTopology().count > 1, let pid = processID(of: window) else { return }
         generation &+= 1
         let key = WindowHandle(pid: pid, element: window)
+        geometry.cancel { $0 == key }
         deciding.removeValue(forKey: key)
         baselines.removeValue(forKey: key)
         memory.finish(key)
@@ -175,6 +197,7 @@ final class LayoutRestore {
 
     func terminated(pid: pid_t) {
         generation &+= 1
+        geometry.cancel { $0.pid == pid }
         memory.forget { $0.pid == pid }
         deciding = deciding.filter { $0.key.pid != pid }
         baselines = baselines.filter { $0.key.pid != pid }
@@ -189,8 +212,10 @@ final class LayoutRestore {
             generation &+= 1
             settleUntil = ProcessInfo.processInfo.systemUptime + 1.5
         }
+        geometry.cancel()
         deciding.removeAll()
         baselines.removeAll()
+        retryBundles = nil
         recordedSignatures.removeAll()
         attempts.removeAll()
         lastDisplays = displays
@@ -233,10 +258,20 @@ final class LayoutRestore {
                         self.deciding.removeValue(forKey: key)
                     }
                 }
-                let records = self.memory.awaitingArchive
-                    ? self.store.archive.matches(for: result.signatures, on: displays, at: Date()) : [:]
-                let moves = self.memory.observe(displays: displays, windows: result.placements,
-                                                settled: true, unavailable: result.unavailable, archived: records.mapValues(\.placement))
+                var records: [WindowHandle: ArchivedWindow] = [:]
+                if self.memory.awaitingArchive {
+                    let running = Set(apps.map { $0.1 })
+                    let eligible = self.retryBundles?.intersection(running) ?? running
+                    let complete = eligible.subtracting(result.incompleteBundles)
+                    records = self.store.archive.matches(for: result.signatures.filter { complete.contains($0.value.bundle) },
+                                                          on: displays, at: Date())
+                    self.retryBundles = eligible.intersection(result.incompleteBundles).filter {
+                        self.store.archive.baseline(for: $0, on: displays).hasLayout(for: displays)
+                    }
+                }
+                let moves = self.memory.observe(displays: displays, windows: result.placements, settled: true,
+                                                unavailable: result.unavailable, archived: records.mapValues(\.placement),
+                                                archiveComplete: self.retryBundles?.isEmpty != false)
                 for (key, frame) in moves {
                     _ = place(key.element, at: frame)
                     if self.attempts[key, default: 0] >= 2 {
@@ -246,25 +281,64 @@ final class LayoutRestore {
                 }
                 // The sample contains pre-move frames. Only untouched, visible windows can be recorded.
                 let visible = result.placements.filter {
-                    !result.unavailable.contains($0.key) && !self.memory.isPending($0.key) && self.deciding[$0.key] == nil && moves[$0.key] == nil
+                    guard let signature = result.signatures[$0.key] else { return false }
+                    return !result.incompleteBundles.contains(signature.bundle) && !result.unavailable.contains($0.key)
+                        && !self.memory.isPending($0.key) && self.deciding[$0.key] == nil && moves[$0.key] == nil
                 }
-                var previous: [WindowSignature] = []
-                var originals: [String: LayoutArchive] = [:]
-                let windows = visible.compactMap { key, placement -> (WindowSignature, WindowPlacement)? in
-                    guard let signature = result.signatures[key] else { return nil }
-                    if self.recordedSignatures[key] == nil {
-                        if originals[signature.bundle] == nil {
-                            originals[signature.bundle] = self.store.archive.baseline(for: signature.bundle, on: displays)
-                        }
-                        self.baselines[key] = originals[signature.bundle]
-                    }
-                    if let old = self.recordedSignatures.updateValue(signature, forKey: key), old.title != signature.title {
-                        previous.append(old)
-                    }
-                    return (signature, placement)
-                }
-                self.store.record(windows, on: displays, replacing: previous)
+                self.record(visible, signatures: result.signatures, on: displays)
             }
+        }
+    }
+
+    private func record(_ visible: [WindowHandle: WindowPlacement], signatures: [WindowHandle: WindowSignature], on displays: [Display]) {
+        var previous: [WindowSignature] = []
+        var originals: [String: LayoutArchive] = [:]
+        let windows = visible.compactMap { key, placement -> (WindowSignature, WindowPlacement)? in
+            guard let signature = signatures[key] else { return nil }
+            if recordedSignatures[key] == nil {
+                if originals[signature.bundle] == nil {
+                    originals[signature.bundle] = store.archive.baseline(for: signature.bundle, on: displays)
+                }
+                baselines[key] = originals[signature.bundle]
+            }
+            if let old = recordedSignatures.updateValue(signature, forKey: key), old.title != signature.title {
+                previous.append(old)
+            }
+            return (signature, placement)
+        }
+        store.record(windows, on: displays, replacing: previous)
+    }
+
+    private func acceptsGeometry(for bundle: String) -> Bool {
+        !memory.awaitingArchive || retryBundles?.contains(bundle) == false
+    }
+
+    func geometryChanged(pid: pid_t, window: AXUIElement) {
+        guard timer != nil, !sleeping else { return }
+        let displays = synchronizeTopology()
+        let key = WindowHandle(pid: pid, element: window)
+        guard displays.count > 1, ProcessInfo.processInfo.systemUptime >= settleUntil,
+              !memory.isPending(key), deciding[key] == nil,
+              let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular,
+              !app.isHidden, let bundle = app.bundleIdentifier, acceptsGeometry(for: bundle) else { return }
+        let info: LayoutApp = (pid, bundle, false)
+        let ordinal = recordedSignatures[key]?.ordinal
+        geometry.receive(key) {
+            if let ordinal {
+                var sample = Sample()
+                _ = readWindow(window, app: info, ordinal: ordinal, displays: displays, into: &sample)
+                return sample
+            }
+            return collect([info], displays: displays)
+        } apply: { [weak self] result in
+            guard let self, !app.isTerminated, !app.isHidden, displays == self.synchronizeTopology(),
+                  self.acceptsGeometry(for: bundle), !self.memory.isPending(key), self.deciding[key] == nil,
+                  !result.incompleteBundles.contains(bundle), !result.unavailable.contains(key), let placement = result.placements[key] else { return }
+            // An older full-desktop read can finish after this targeted read.
+            self.generation &+= 1
+            let window = [key: placement]
+            self.memory.record(placement, for: key)
+            self.record(window, signatures: result.signatures, on: displays)
         }
     }
 }
