@@ -138,6 +138,8 @@ final class ScreenshotThumbnail {
     func keyDown(_ key: Int, flags: CGEventFlags) {
         guard isEnabled else { return }
         if let chord = ScreenshotChord(keyCode: key, flags: flags) {
+            // A new screenshot is a new presentation even if macOS reuses the element.
+            presentation = ThumbnailPresentation()
             watch(for: chord.watchDuration, replaceDeadline: true)
         } else if key == kVK_Escape { finish() }
     }

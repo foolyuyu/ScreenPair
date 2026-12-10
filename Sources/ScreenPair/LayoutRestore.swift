@@ -101,6 +101,9 @@ final class LayoutRestore {
     private var attempts: [WindowHandle: Int] = [:]
     private let worker = DispatchQueue(label: "ScreenPair.layout-sampler", qos: .utility)
 
+    /// Apps chosen in Settings → 排除应用 are neither recorded nor placed.
+    var excluded: (String) -> Bool = { _ in false }
+
     init(archiveURL: URL? = URL.applicationSupportDirectory.appendingPathComponent("ScreenPair/layouts.json")) {
         store = LayoutArchiveFile(url: archiveURL)
     }
@@ -150,7 +153,10 @@ final class LayoutRestore {
         let key = WindowHandle(pid: pid, element: window)
         if memory.isPending(key) || deciding[key] != nil { return true }
         guard let app = NSRunningApplication(processIdentifier: pid),
-              app.activationPolicy == .regular, let bundle = app.bundleIdentifier else { return false }
+              app.activationPolicy == .regular, let bundle = app.bundleIdentifier, !excluded(bundle) else { return false }
+        // Memory only covers windows an app restores while it starts. A window it opens
+        // later without an operation appears on the pointer display.
+        guard let launched = app.launchDate, Date().timeIntervalSince(launched) < 20 else { return false }
         let baseline = baselines.removeValue(forKey: key) ?? store.archive.baseline(for: bundle, on: displays)
         guard baseline.hasLayout(for: displays) else { return false }
         let pids = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
@@ -231,7 +237,8 @@ final class LayoutRestore {
         // extended desktop can sample AX windows or apply a saved placement.
         guard displays.count > 1, !inFlight, now >= settleUntil else { return }
         let apps = NSWorkspace.shared.runningApplications.compactMap { app -> (pid_t, String, Bool)? in
-            guard app.activationPolicy == .regular, let id = app.bundleIdentifier, app.processIdentifier != getpid() else { return nil }
+            guard app.activationPolicy == .regular, let id = app.bundleIdentifier, app.processIdentifier != getpid(),
+                  !excluded(id) else { return nil }
             return (app.processIdentifier, id, app.isHidden)
         }
         let prune = now - lastPrune > 60
@@ -320,7 +327,7 @@ final class LayoutRestore {
         guard displays.count > 1, ProcessInfo.processInfo.systemUptime >= settleUntil,
               !memory.isPending(key), deciding[key] == nil,
               let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular,
-              !app.isHidden, let bundle = app.bundleIdentifier, acceptsGeometry(for: bundle) else { return }
+              !app.isHidden, let bundle = app.bundleIdentifier, !excluded(bundle), acceptsGeometry(for: bundle) else { return }
         let info: LayoutApp = (pid, bundle, false)
         let ordinal = recordedSignatures[key]?.ordinal
         geometry.receive(key) {

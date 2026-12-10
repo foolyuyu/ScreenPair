@@ -45,7 +45,6 @@ final class WindowFollowing {
     private var dialogOrigin: DialogOrigin?
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
-    /// `excluded` only narrows following to fixture apps in tests.
     init(mover: WindowMover, excluded: @escaping (String) -> Bool = { _ in false }, interaction: InteractionDisplay = InteractionDisplay(),
          selectedWindow: @escaping () -> (NSRunningApplication, AXUIElement?)? = {
              guard let app = NSWorkspace.shared.frontmostApplication, app.activationPolicy == .regular else { return nil }

@@ -6,7 +6,7 @@ import ServiceManagement
 @MainActor final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let prefs = UserDefaults.standard
     private let finder = WindowMover()
-    private lazy var following = WindowFollowing(mover: finder, interaction: interaction)
+    private lazy var following = WindowFollowing(mover: finder, excluded: isExcluded, interaction: interaction)
     private let layout = LayoutRestore()
     private let interaction: InteractionDisplay
     private lazy var banners = NotificationBanners { [weak self] in
@@ -41,11 +41,14 @@ import ServiceManagement
         static let finder = "followFinderDocuments"
         static let restore = "restoreLayouts"
         static let banners = "followNotificationBanners"
-        static let retiredExclusions = "excludedApplications"
+        static let exclusions = "excludedApplications"
         static let thumbnail = "screenshotThumbnailFollowsPointer"
         static let retiredHotkeys = "screenshotShortcuts"
     }
 
+
+    private var exclusions: [String: String] { prefs.dictionary(forKey: Key.exclusions) as? [String: String] ?? [:] }
+    private func isExcluded(_ id: String) -> Bool { exclusions[id] != nil }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Bound AX queries even for elements returned by hit testing in an unresponsive app.
@@ -54,7 +57,6 @@ import ServiceManagement
                                     Key.thumbnail: true])
         // ScreenPair no longer takes over screenshot keys; macOS kept its own bindings.
         prefs.removeObject(forKey: Key.retiredHotkeys)
-        prefs.removeObject(forKey: Key.retiredExclusions)
         let barItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         barItem.button?.image = NSImage(systemSymbolName: "display.2", accessibilityDescription: "ScreenPair 双屏设置")
         barItem.button?.toolTip = "ScreenPair · 双屏设置"
@@ -66,6 +68,7 @@ import ServiceManagement
             self?.brightnessRows[config.displayUUID]?.title = "\(config.displayName) · \(level)"
         }
         brightness.start { [weak self] in self?.interaction.screen }
+        layout.excluded = { [weak self] in self?.isExcluded($0) == true }
         finder.didPlace = { [weak self] window in self?.layout.claim(window) }
         following.pendingLayout = { [weak self] window in self?.layout.isPending(window) == true }
         interaction.screenshotKey = { [weak self] in self?.thumbnail.keyDown($0, flags: $1) }
@@ -207,6 +210,14 @@ import ServiceManagement
                              (Key.restore, "重连显示器时恢复布局")] {
             add(title, #selector(toggleRule(_:)), to: rules, key: key, checked: prefs.bool(forKey: key))
         }
+        let excluded = submenu("排除应用", in: settings)
+        var apps = exclusions
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+            if let id = app.bundleIdentifier { apps[id] = app.localizedName ?? id }
+        }
+        for (id, name) in apps.sorted(by: { $0.value.localizedStandardCompare($1.value) == .orderedAscending }) {
+            add(name, #selector(toggleApp(_:)), to: excluded, key: id, checked: isExcluded(id))
+        }
         add("通知跟随指针", #selector(toggleRule(_:)), to: settings, key: Key.banners, checked: prefs.bool(forKey: Key.banners))
         add("截图缩略图跟随指针", #selector(toggleRule(_:)), to: settings, key: Key.thumbnail, checked: prefs.bool(forKey: Key.thumbnail))
         let light = submenu("外接屏亮度", in: settings)
@@ -260,6 +271,19 @@ import ServiceManagement
         prefs.set(!prefs.bool(forKey: key), forKey: key)
         if key != Key.banners && key != Key.thumbnail { following.cancel() }
         refresh()
+    }
+
+    @objc private func toggleApp(_ row: NSMenuItem) {
+        guard let id = row.representedObject as? String else { return }
+        var values = exclusions
+        if values.removeValue(forKey: id) == nil { values[id] = row.title }
+        prefs.set(values, forKey: Key.exclusions)
+        following.cancel()
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: id) {
+            layout.terminated(pid: app.processIdentifier)
+            if isExcluded(id) { following.terminated(app.processIdentifier) }
+            else { following.watch(app) }
+        }
     }
 
     @objc private func requestAccessibility() {
