@@ -47,6 +47,7 @@ final class InteractionDisplay {
     var interrupted: (() -> Void)?
     var frontmostPID: () -> pid_t? = { nil }
     var keyboardCommand: ((pid_t, CGDirectDisplayID, TimeInterval) -> Void)?
+    var screenshotKey: ((Int, CGEventFlags) -> Void)?
     var switchedApplication: ((pid_t, TimeInterval, CGDirectDisplayID) -> Void)?
     private final class Press {
         let click: DisplayClick
@@ -59,6 +60,7 @@ final class InteractionDisplay {
     private var desktopSince: TimeInterval = 0
     private let pointer: () -> CGPoint?
     private var watchesCommands = false
+    private var watchesScreenshots = false
     private var watchesSwitcher = false
     private var switchGesture = ApplicationSwitchGesture()
     private var global: Any?
@@ -85,16 +87,17 @@ final class InteractionDisplay {
         desktopSince = ProcessInfo.processInfo.systemUptime
     }
 
-    func start(watchingSwitcher: Bool = false, watchingCommands: Bool = false) {
-        if watchesSwitcher != watchingSwitcher || watchesCommands != watchingCommands {
+    func start(watchingSwitcher: Bool = false, watchingCommands: Bool = false, watchingScreenshots: Bool = false) {
+        if watchesSwitcher != watchingSwitcher || watchesCommands != watchingCommands || watchesScreenshots != watchingScreenshots {
             stop()
             watchesSwitcher = watchingSwitcher
+            watchesScreenshots = watchingScreenshots
             watchesCommands = watchingCommands
         }
         guard tap == nil && global == nil && local == nil else { return }
         var types: [CGEventType] = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp,
                                     .otherMouseUp, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
-        if watchesSwitcher || watchesCommands { types.append(.keyDown) }
+        if watchesSwitcher || watchesCommands || watchesScreenshots { types.append(.keyDown) }
         if watchesSwitcher { types.append(.flagsChanged) }
         let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
         // A passive tap also sees tracking loops in the Dock and system menu bar.
@@ -121,7 +124,7 @@ final class InteractionDisplay {
         } else {
             var mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp,
                                                 .otherMouseUp, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
-            if watchesSwitcher || watchesCommands { mask.insert(.keyDown) }
+            if watchesSwitcher || watchesCommands || watchesScreenshots { mask.insert(.keyDown) }
             if watchesSwitcher { mask.insert(.flagsChanged) }
             global = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] in self?.receive($0) }
             local = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] in self?.receive($0); return $0 }
@@ -161,6 +164,9 @@ final class InteractionDisplay {
     func receive(_ type: CGEventType, event: CGEvent, deferred: Bool = false) {
         switch type {
         case .keyDown, .flagsChanged:
+            if type == .keyDown, watchesScreenshots, event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+                screenshotKey?(Int(event.getIntegerValueField(.keyboardEventKeycode)), event.flags)
+            }
             if type == .keyDown, watchesCommands, event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
                 let key = Int(event.getIntegerValueField(.keyboardEventKeycode))
                 let shortcut = !event.flags.intersection([.maskCommand, .maskControl]).isEmpty

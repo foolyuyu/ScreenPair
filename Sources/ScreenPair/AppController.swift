@@ -69,6 +69,7 @@ import ServiceManagement
         finder.didPlace = { [weak self] window in self?.layout.claim(window) }
         following.pendingLayout = { [weak self] window in self?.layout.isPending(window) == true }
         following.layoutPlacement = { [weak self] window in self?.layout.placeNewWindow(window) == true }
+        interaction.screenshotKey = { [weak self] in self?.thumbnail.keyDown($0, flags: $1) }
         interaction.inputBegan = { [weak self] click in self?.following.newInput(at: click.timestamp) }
         interaction.began = { [weak self] click in self?.following.begin(click) ?? false }
         interaction.completed = { [weak self] click in self?.following.finishClick(at: click.timestamp) }
@@ -119,9 +120,11 @@ import ServiceManagement
         }
         let windowsOn = trusted && !sleeping && !prefs.bool(forKey: Key.paused)
         following.followAppSwitch = prefs.bool(forKey: Key.appSwitch)
+        let screenshotsOn = trusted && !sleeping && desktop.isExtended && prefs.bool(forKey: Key.thumbnail)
         if desktop.isExtended {
             if let lastTrust, lastTrust != trusted { interaction.stop() }
-            interaction.start(watchingSwitcher: windowsOn && following.followAppSwitch, watchingCommands: windowsOn && prefs.bool(forKey: Key.within))
+            interaction.start(watchingSwitcher: windowsOn && following.followAppSwitch, watchingCommands: windowsOn && prefs.bool(forKey: Key.within),
+                              watchingScreenshots: screenshotsOn)
         }
         lastTrust = trusted
         banners.update(enabled: trusted && !sleeping && prefs.bool(forKey: Key.banners), topology: desktop)
@@ -130,7 +133,7 @@ import ServiceManagement
         following.fromFinder = prefs.bool(forKey: Key.finder)
         following.setMonitoring(windowsOn && desktop.isExtended && (following.dock || following.withinApps || following.fromFinder || following.followAppSwitch))
         if !sleeping { layout.enable(windowsOn && prefs.bool(forKey: Key.restore)) }
-        thumbnail.enable(trusted && !sleeping && desktop.isExtended && prefs.bool(forKey: Key.thumbnail))
+        thumbnail.enable(screenshotsOn)
         let windowStatus: String
         if !desktop.isExtended { windowStatus = "系统默认" }
         else if !trusted { windowStatus = "需要辅助功能权限" }
@@ -274,11 +277,13 @@ import ServiceManagement
     @objc private func launched(_ note: Notification) {
         if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
             if app.bundleIdentifier == NotificationBannerAX.bundleID { refresh() }
+            if app.bundleIdentifier == ScreenshotThumbnail.bundleID { thumbnail.launched(app.processIdentifier) }
             following.launched(app)
         }
     }
     @objc private func terminated(_ note: Notification) {
         if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+            thumbnail.terminated(app.processIdentifier)
             following.terminated(app.processIdentifier)
             layout.terminated(pid: app.processIdentifier)
         }

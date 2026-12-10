@@ -15,6 +15,37 @@ final class ScreenshotThumbnailTests: XCTestCase {
         XCTAssertEqual(ScreenshotChord.selection.watchDuration, 60)
     }
 
+    func testRepeatedNotificationsAndASecondShortcutCannotRewriteALiveThumbnail() {
+        var presentation = ThumbnailPresentation<Int>()
+        let small = CGSize(width: 52, height: 83)
+        let full = CGSize(width: 128, height: 83)
+        XCTAssertNil(presentation.destination(for: 1, size: small, pointer: 7))
+        XCTAssertNil(presentation.destination(for: 1, size: full, pointer: 8))
+        XCTAssertEqual(presentation.destination(for: 1, size: full, pointer: 8), 7)
+        presentation.complete(1)
+        presentation.cancel()
+        presentation.retain([1, 2])
+        XCTAssertNil(presentation.destination(for: 1, size: full, pointer: 8))
+        XCTAssertNil(presentation.destination(for: 2, size: full, pointer: 8))
+        XCTAssertEqual(presentation.destination(for: 2, size: full, pointer: 7), 8)
+        presentation.retain([2])
+        XCTAssertTrue(presentation.needsPlacement(1))
+    }
+
+    func testUsableCornerExcludesBottomOrRightDockAndIdentifiesTheMatchingHost() {
+        let display = CGRect(x: 1280, y: -248, width: 1920, height: 1080)
+        for visible in [CGRect(x: 1280, y: -224, width: 1920, height: 990),
+                        CGRect(x: 1280, y: -224, width: 1840, height: 1056)] {
+            let target = ThumbnailPlacement.position(on: visible, host: display.size, thumbnailHeight: 83)
+            let actual = host(afterWriting: target, host: display.size, thumbnailHeight: 83)
+            XCTAssertTrue(ThumbnailPlacement.isPlaced(host: actual, on: visible))
+            XCTAssertFalse(ThumbnailPlacement.isPlaced(host: display, on: visible))
+            let thumbnail = CGRect(x: actual.maxX - 120, y: actual.maxY - 83, width: 120, height: 83)
+            XCTAssertEqual(ThumbnailPlacement.hostIndex(for: thumbnail, in: [display, actual]), 1)
+            XCTAssertNil(ThumbnailPlacement.hostIndex(for: thumbnail, in: [actual, actual]))
+        }
+    }
+
     /// Measured on macOS 26: a 1280×832 host on the built-in display and an 83.2 pt
     /// thumbnail. Writing (x, y) put the host at (x, y − 748.8).
     private func host(afterWriting point: CGPoint, host size: CGSize, thumbnailHeight: CGFloat) -> CGRect {

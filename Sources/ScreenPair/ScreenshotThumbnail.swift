@@ -30,108 +30,142 @@ enum ThumbnailPlacement {
         CGPoint(x: display.maxX - host.width, y: display.maxY - thumbnailHeight)
     }
 
+    static func hostIndex(for thumbnail: CGRect, in bounds: [CGRect]) -> Int? {
+        let aligned = bounds.indices.filter { isPlaced(host: thumbnail, on: bounds[$0]) }
+        let center = CGPoint(x: thumbnail.midX, y: thumbnail.midY)
+        let matches = aligned.isEmpty ? bounds.indices.filter { bounds[$0].contains(center) } : aligned
+        return matches.count == 1 ? matches[0] : nil
+    }
+
     static func isPlaced(host: CGRect, on display: CGRect) -> Bool {
         abs(host.maxX - display.maxX) <= 2 && abs(host.maxY - display.maxY) <= 2
     }
 }
 
-/// Moves the native screenshot thumbnail to the display under the pointer. It
-/// watches the screenshot keys and the screenshot UI's new windows, never reads
-/// pixels, and writes one position per presentation: repeated writes interrupt
-/// the system's slide-in animation.
-final class ScreenshotThumbnail: NSObject {
+/// An AX element can be announced by both the keyboard watch and several AX
+/// notifications. Keep its identity after a write, until that presentation disappears.
+struct ThumbnailPresentation<ID: Hashable> {
+    private var handled = Set<ID>()
+    private var candidate: (id: ID, size: CGSize, display: CGDirectDisplayID)?
+
+    mutating func retain(_ windows: Set<ID>) {
+        handled.formIntersection(windows)
+        if let candidate, !windows.contains(candidate.id) { self.candidate = nil }
+    }
+
+    mutating func forget(_ id: ID) {
+        handled.remove(id)
+        if candidate?.id == id { candidate = nil }
+    }
+
+    mutating func cancel() { candidate = nil }
+
+    func needsPlacement(_ id: ID) -> Bool { !handled.contains(id) }
+
+    mutating func destination(for id: ID, size: CGSize, pointer: CGDirectDisplayID?) -> CGDirectDisplayID? {
+        guard needsPlacement(id) else { return nil }
+        if candidate?.id != id {
+            candidate = pointer.map { (id, size, $0) }
+            return nil
+        }
+        guard candidate?.size == size else { candidate?.size = size; return nil }
+        return candidate?.display
+    }
+
+    mutating func complete(_ id: ID) {
+        handled.insert(id)
+        candidate = nil
+    }
+}
+
+private struct ThumbnailHost {
+    let id: CGWindowID
+    let bounds: CGRect
+
+    init?(_ row: [String: Any], pid: pid_t) {
+        guard (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+              let id = row[kCGWindowNumber as String] as? CGWindowID,
+              let raw = row[kCGWindowBounds as String] as? NSDictionary,
+              let bounds = CGRect(dictionaryRepresentation: raw),
+              bounds.width > 400, bounds.height > 400 else { return nil }
+        self.id = id
+        self.bounds = bounds
+    }
+}
+
+final class ScreenshotThumbnail {
     static let bundleID = "com.apple.screencaptureui"
-    private var tap: CFMachPort?
     private var observer: AXObserver?
     private var observedPID: pid_t?
     private var timer: Timer?
     private var deadline: TimeInterval = 0
-    private var lastSize: CGSize?
+    private var presentation = ThumbnailPresentation<AXUIElement>()
     private let log = Logger(subsystem: "io.github.foolyuyu.ScreenPair", category: "screenshot-thumbnail")
-
-    var isEnabled: Bool { tap != nil }
+    private(set) var isEnabled = false
 
     func enable(_ enabled: Bool) {
-        guard enabled else {
-            if let tap { CFMachPortInvalidate(tap) }
-            tap = nil
-            NSWorkspace.shared.notificationCenter.removeObserver(self)
+        isEnabled = enabled
+        if enabled {
+            if observer == nil, let app = NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleID).first {
+                observe(app.processIdentifier)
+            }
+        } else {
             stopObserving()
             finish()
-            return
         }
-        if let tap {
-            if !CGEvent.tapIsEnabled(tap: tap) { CGEvent.tapEnable(tap: tap, enable: true) }
-            return
-        }
-        let mask = CGEventMask(1) << CGEventType.keyDown.rawValue
-        tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
-                                eventsOfInterest: mask, callback: { _, type, event, info in
-            let pass = Unmanaged.passUnretained(event)
-            guard let info else { return pass }
-            let owner = Unmanaged<ScreenshotThumbnail>.fromOpaque(info).takeUnretainedValue()
-            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                if let tap = owner.tap { CGEvent.tapEnable(tap: tap, enable: true) }
-                return pass
-            }
-            guard type == .keyDown, event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { return pass }
-            let key = Int(event.getIntegerValueField(.keyboardEventKeycode))
-            if let chord = ScreenshotChord(keyCode: key, flags: event.flags) {
-                owner.watch(for: chord.watchDuration)
-            } else if key == kVK_Escape, owner.timer != nil, owner.lastSize == nil {
-                owner.finish()
-            }
-            return pass
-        }, userInfo: Unmanaged.passUnretained(self).toOpaque())
-        if let tap {
-            CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
-            CGEvent.tapEnable(tap: tap, enable: true)
-        }
-        // The ⌘⇧5 toolbar's capture button, the Screenshot app and timed captures
-        // present a thumbnail without a key at that moment.
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(launched(_:)),
-                                                          name: NSWorkspace.didLaunchApplicationNotification, object: nil)
-        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleID).first { observe(app.processIdentifier) }
     }
 
-    @objc private func launched(_ note: Notification) {
-        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              app.bundleIdentifier == Self.bundleID else { return }
-        observe(app.processIdentifier)
+    func launched(_ pid: pid_t) {
+        guard isEnabled else { return }
+        observe(pid)
+        // The first window can already exist when Workspace reports the launch.
+        watch(for: 5)
+    }
+
+    func terminated(_ pid: pid_t) {
+        if observedPID == pid { stopObserving() }
+    }
+
+    func keyDown(_ key: Int, flags: CGEventFlags) {
+        guard isEnabled else { return }
+        if let chord = ScreenshotChord(keyCode: key, flags: flags) {
+            watch(for: chord.watchDuration, replaceDeadline: true)
+        } else if key == kVK_Escape { finish() }
     }
 
     private func observe(_ pid: pid_t) {
         guard observedPID != pid || observer == nil else { return }
-        stopObserving()
+        if observedPID != pid { stopObserving() }
+        observedPID = pid
         var created: AXObserver?
-        guard AXObserverCreate(pid, { _, _, _, info in
+        guard AXObserverCreate(pid, { sender, element, notification, info in
             guard let info else { return }
-            Unmanaged<ScreenshotThumbnail>.fromOpaque(info).takeUnretainedValue().windowAppeared()
+            let owner = Unmanaged<ScreenshotThumbnail>.fromOpaque(info).takeUnretainedValue()
+            guard sender === owner.observer else { return }
+            if notification as String == kAXUIElementDestroyedNotification {
+                owner.presentation.forget(element)
+            } else { owner.watch(for: 5) }
         }, &created) == .success, let created else { return }
         let context = Unmanaged.passUnretained(self).toOpaque()
-        for name in [kAXWindowCreatedNotification, kAXFocusedWindowChangedNotification] {
-            AXObserverAddNotification(created, applicationElement(pid), name as CFString, context)
-        }
-        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .commonModes)
+        let app = applicationElement(pid)
+        let names = [kAXWindowCreatedNotification, kAXFocusedWindowChangedNotification]
+        let registrations = names.map { AXObserverAddNotification(created, app, $0 as CFString, context) }
+        guard registrations.contains(.success) else { return } // Retry on refresh.
+        AXObserverAddNotification(created, app, kAXUIElementDestroyedNotification as CFString, context)
         observer = created
-        observedPID = pid
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .commonModes)
     }
 
     private func stopObserving() {
         if let observer { CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes) }
         observer = nil
         observedPID = nil
+        presentation = ThumbnailPresentation()
     }
 
-    private func windowAppeared() {
-        if let pid = observedPID, NSRunningApplication(processIdentifier: pid)?.isTerminated != false { stopObserving(); return }
-        // Keep a longer watch that a screenshot key already started.
-        if timer == nil || deadline - ProcessInfo.processInfo.systemUptime < 5 { watch(for: 5) }
-    }
-
-    private func watch(for duration: TimeInterval) {
-        deadline = ProcessInfo.processInfo.systemUptime + duration
-        lastSize = nil
+    private func watch(for duration: TimeInterval, replaceDeadline: Bool = false) {
+        let until = ProcessInfo.processInfo.systemUptime + duration
+        deadline = replaceDeadline ? until : max(deadline, until)
         guard timer == nil else { return }
         let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in self?.poll() }
         RunLoop.main.add(timer, forMode: .common)
@@ -141,53 +175,47 @@ final class ScreenshotThumbnail: NSObject {
     private func finish() {
         timer?.invalidate()
         timer = nil
-        lastSize = nil
+        deadline = 0
+        presentation.cancel()
     }
 
     private func poll() {
         guard ProcessInfo.processInfo.systemUptime < deadline else { finish(); return }
-        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleID).first,
-              let (thumbnail, frame) = thumbnail(in: app.processIdentifier) else { lastSize = nil; return }
-        // Wait until the slide-in has settled on its final size, then write once.
-        guard lastSize == frame.size else { lastSize = frame.size; return }
-        finish()
-        place(thumbnail, frame: frame, pid: app.processIdentifier)
-    }
-
-    private func thumbnail(in pid: pid_t) -> (AXUIElement, CGRect)? {
-        let windows = attribute(applicationElement(pid), kAXWindowsAttribute) as? [AXUIElement] ?? []
-        for window in windows where attribute(window, kAXSubroleAttribute) as? String == "AXSystemDialog" {
-            if let frame = windowFrame(window), frame.width > 0, frame.height > 0, frame.width < 400, frame.height < 400 {
-                return (window, frame)
-            }
-        }
-        return nil
-    }
-
-    private func host(for thumbnail: CGRect, pid: pid_t) -> CGRect? {
-        let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        let center = CGPoint(x: thumbnail.midX, y: thumbnail.midY)
-        return rows.lazy.compactMap { row -> CGRect? in
-            guard (row[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
-                  let bounds = row[kCGWindowBounds as String] as? NSDictionary,
-                  let rect = CGRect(dictionaryRepresentation: bounds),
-                  rect.width >= 400, rect.height >= 400, rect.contains(center) else { return nil }
-            return rect
-        }.first
-    }
-
-    private func place(_ thumbnail: AXUIElement, frame: CGRect, pid: pid_t) {
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleID).first else { return }
+        let pid = app.processIdentifier
+        if observedPID != pid { observe(pid) }
+        guard let windows = attribute(applicationElement(pid), kAXWindowsAttribute) as? [AXUIElement] else { return }
+        presentation.retain(Set(windows))
+        guard let (window, frame) = windows.lazy.compactMap({ window -> (AXUIElement, CGRect)? in
+            guard self.presentation.needsPlacement(window),
+                  attribute(window, kAXSubroleAttribute) as? String == kAXSystemDialogSubrole,
+                  let frame = windowFrame(window), frame.width < 400, frame.height < 400 else { return nil }
+            return (window, frame)
+        }).first else { presentation.cancel(); return }
         let topology = DisplayTopology.read()
-        guard topology.isExtended, let pointer = CGEvent(source: nil)?.location,
-              let id = topology.display(at: pointer), let host = host(for: frame, pid: pid) else { return }
-        let display = CGDisplayBounds(id)
-        guard !ThumbnailPlacement.isPlaced(host: host, on: display) else { return }
-        let target = ThumbnailPlacement.position(on: display, host: host.size, thumbnailHeight: frame.height)
-        let written = setPosition(thumbnail, to: target)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [log, weak self] in
-            let moved = self?.host(for: CGRect(x: target.x + host.width - frame.width / 2, y: target.y + frame.height / 2,
-                                               width: 1, height: 1), pid: pid)
-            log.notice("缩略图移到显示器 \(id) 写入 \(written) 宿主 \(String(describing: moved), privacy: .public)")
+        guard topology.isExtended else { finish(); return }
+        let pointer = CGEvent(source: nil).flatMap { topology.display(at: $0.location) }
+        guard let id = presentation.destination(for: window, size: frame.size, pointer: pointer),
+              let screen = screenWithID(id), let host = host(for: frame, pid: pid) else { return }
+        let visible = displayInfo(screen).usable
+        presentation.complete(window)
+        finish()
+        guard !ThumbnailPlacement.isPlaced(host: host.bounds, on: visible) else { return }
+        let target = ThumbnailPlacement.position(on: visible, host: host.bounds.size, thumbnailHeight: frame.height)
+        let written = setPosition(window, to: target)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [log] in
+            let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, host.id) as? [[String: Any]]
+            let actual = rows?.first.flatMap { ThumbnailHost($0, pid: pid)?.bounds }
+            let aligned = actual.map { ThumbnailPlacement.isPlaced(host: $0, on: visible) } ?? false
+            log.notice("缩略图移到显示器 \(id) 写入 \(written) 对齐 \(aligned) 宿主 \(String(describing: actual), privacy: .public)")
         }
     }
+
+    private func host(for thumbnail: CGRect, pid: pid_t) -> ThumbnailHost? {
+        let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        let hosts = rows.compactMap { ThumbnailHost($0, pid: pid) }
+        return ThumbnailPlacement.hostIndex(for: thumbnail, in: hosts.map(\.bounds)).map { hosts[$0] }
+    }
+
+    deinit { stopObserving(); timer?.invalidate() }
 }
