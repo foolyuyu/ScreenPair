@@ -1,10 +1,12 @@
 import AppKit
 
 @MainActor final class BrightnessSettings: NSObject, NSWindowDelegate {
-    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 338),
+    let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 378),
                           styleMask: [.titled, .closable], backing: .buffered, defer: false)
     private let popup = NSPopUpButton()
+    private let method = NSSegmentedControl(labels: ["仅软件调光", "分段调光"], trackingMode: .selectOne, target: nil, action: nil)
     private let detail = NSTextField(wrappingLabelWithString: "")
+    private let hint = NSTextField(labelWithString: "")
     private let backlight = NSSlider(), bright = NSSlider(), dark = NSSlider()
     private let numbers = (0..<3).map { _ in NSTextField(labelWithString: "—") }
     private let defaults = NSButton(), cancel = NSButton(), save = NSButton()
@@ -16,6 +18,7 @@ import AppKit
     private var values: BrightnessEditorValues?
     private var saving = false
     var selection: UUID? { selected?.uuid }
+    private var softwareOnly: Bool { method.selectedSegment == 0 }
     var didClose: (() -> Void)?
 
     init(controller: @escaping (UUID) -> MappingController) {
@@ -49,10 +52,17 @@ import AppKit
         detail.textColor = .secondaryLabelColor
         place(detail, x: 99, top: 48, width: 318, height: 34)
 
-        label("最亮一档", top: 87, heading: true)
-        label("最暗一档", top: 187, heading: true)
+        label("调节方式", top: 88)
+        method.setAccessibilityLabel("调节方式")
+        method.target = self
+        method.action = #selector(switchMethod)
+        method.segmentDistribution = .fillEqually
+        method.selectedSegment = 0
+        place(method, x: 96, top: 82, width: 325, height: 30)
+        label("最亮一档", top: 127, heading: true)
+        label("最暗一档", top: 227, heading: true)
         let sliders = [backlight, bright, dark]
-        for (index, top) in [114, 145, 215].enumerated() {
+        for (index, top) in [154, 185, 255].enumerated() {
             let text = index == 0 ? "背光" : "白色上限"
             label(text, top: CGFloat(top))
             let slider = sliders[index]
@@ -66,17 +76,16 @@ import AppKit
             numbers[index].alignment = .right
             place(numbers[index], x: 355, top: CGFloat(top), width: 62, height: 20)
         }
-        let hint = NSTextField(labelWithString: "最暗一档的背光固定为 0，再用白色上限继续压暗。")
         hint.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         hint.textColor = .secondaryLabelColor
-        place(hint, x: 22, top: 244, width: 395, height: 20)
+        place(hint, x: 22, top: 284, width: 395, height: 20)
 
         func button(_ button: NSButton, _ title: String, _ action: Selector, x: CGFloat, width: CGFloat) {
             button.title = title
             button.bezelStyle = .rounded
             button.target = self
             button.action = action
-            place(button, x: x, top: 284, width: width, height: 32)
+            place(button, x: x, top: 324, width: width, height: 32)
         }
         button(defaults, "恢复默认", #selector(resetDefaults), x: 16, width: 92)
         button(cancel, "取消", #selector(close), x: 261, width: 78)
@@ -116,6 +125,7 @@ import AppKit
         saving = false
         setEnabled(false)
         numbers.forEach { $0.stringValue = "—" }
+        hint.stringValue = ""
         selected = displays.indices.contains(popup.indexOfSelectedItem) ? displays[popup.indexOfSelectedItem] : nil
         guard let selected else { detail.stringValue = "未连接外接显示器"; return }
         guard !selected.mirrored else { detail.stringValue = "不支持亮度调节：显示器正在镜像"; return }
@@ -131,8 +141,9 @@ import AppKit
             switch result {
             case .success(let values):
                 self.values = values
-                self.backlight.maxValue = Double(values.maximum)
-                self.backlight.integerValue = min(values.curve.maximumHardware, values.maximum)
+                self.method.selectedSegment = values.curve.mode == .software ? 0 : 1
+                self.backlight.maxValue = Double(max(1, values.maximum ?? values.curve.maximumHardware))
+                self.backlight.integerValue = min(values.curve.maximumHardware, Int(self.backlight.maxValue))
                 self.bright.doubleValue = max(30, (values.curve.highWhite * 100).rounded())
                 self.dark.doubleValue = max(10, (values.curve.lowWhite * 100).rounded())
                 self.updateNumbers()
@@ -145,7 +156,10 @@ import AppKit
     }
 
     private func setEnabled(_ enabled: Bool) {
-        for control in [backlight, bright, dark] { control.isEnabled = enabled }
+        method.isEnabled = enabled && values?.maximum != nil
+        backlight.isEnabled = enabled && !softwareOnly
+        bright.isEnabled = enabled
+        dark.isEnabled = enabled
         defaults.isEnabled = enabled
         save.isEnabled = enabled
     }
@@ -157,34 +171,64 @@ import AppKit
     }
 
     private func showLevel(_ level: Int) {
-        detail.stringValue = "当前档位 \(level) · 机身按键与 F1/F2 共用这套刻度"
+        detail.stringValue = "当前亮度 \(level) / 100  ·  F1 调暗，F2 调亮"
     }
 
     private func updateNumbers() {
-        dark.doubleValue = min(dark.doubleValue.rounded(), bright.doubleValue.rounded())
-        numbers[0].stringValue = String(backlight.integerValue)
+        let needsRange = softwareOnly || backlight.integerValue == 0
+        dark.doubleValue = min(dark.doubleValue.rounded(), bright.doubleValue.rounded() - (needsRange ? 1 : 0))
+        backlight.isHidden = softwareOnly
+        numbers[0].frame.origin.x = softwareOnly ? 96 : 355
+        numbers[0].frame.size.width = softwareOnly ? 320 : 62
+        numbers[0].alignment = softwareOnly ? .left : .right
+        numbers[0].textColor = softwareOnly ? .secondaryLabelColor : .labelColor
+        numbers[0].stringValue = softwareOnly ? "由显示器机身按键控制" : String(backlight.integerValue)
         numbers[1].stringValue = "\(bright.integerValue)%"
         numbers[2].stringValue = "\(dark.integerValue)%"
+        if softwareOnly {
+            hint.stringValue = "如果调节时屏幕会闪，建议用仅软件调光。"
+        } else if curve.crossover == 0 {
+            hint.stringValue = "白色上限保持不变，亮度键只调背光。"
+        } else if curve.crossover == 100 {
+            hint.stringValue = "背光保持在 0，亮度键只调白色输出。"
+        } else {
+            hint.stringValue = "调亮时先提高白色上限，超过 \(curve.crossover) 档后只调背光。"
+        }
     }
 
     private var curve: BrightnessCurve {
-        BrightnessCurve(maximumHardware: backlight.integerValue, lowWhite: dark.doubleValue / 100, highWhite: bright.doubleValue / 100)
+        BrightnessCurve(maximumHardware: backlight.integerValue, lowWhite: dark.doubleValue / 100,
+                        highWhite: bright.doubleValue / 100, mode: softwareOnly ? .software : .split)
+    }
+
+    @objc private func switchMethod() {
+        guard let values, !saving else { return }
+        if softwareOnly, dark.integerValue == bright.integerValue {
+            dark.doubleValue = BrightnessCurve.defaultLowWhite * 100
+        }
+        setEnabled(true)
+        updateNumbers()
+        showLevel(values.level)
+        worker?.preview(curve, level: values.level)
     }
 
     @objc private func slide(_ slider: NSSlider) {
         guard let values, !saving else { return }
         slider.doubleValue = slider.doubleValue.rounded()
         updateNumbers()
-        showLevel(values.level)
-        worker?.preview(curve, level: slider === dark ? 0 : 100)
+        let low = slider === dark
+        let endpoint = low ? "最暗" : "最亮"
+        detail.stringValue = "正在预览\(endpoint)一档 · 保存后回到 \(values.level) / 100"
+        worker?.preview(curve, level: low ? 0 : 100)
     }
 
     @objc private func resetDefaults() {
         guard let values else { return }
-        backlight.integerValue = values.maximum
+        method.selectedSegment = 0
+        backlight.integerValue = values.maximum ?? 0
         bright.integerValue = 100
-        dark.integerValue = 100
-        slide(bright)
+        dark.doubleValue = BrightnessCurve.defaultLowWhite * 100
+        switchMethod()
     }
 
     @objc private func saveMapping() {

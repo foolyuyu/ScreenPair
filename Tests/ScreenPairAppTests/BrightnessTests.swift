@@ -4,20 +4,57 @@ import XCTest
 final class BrightnessTests: XCTestCase {
     let curve = BrightnessCurve(maximumHardware: 40, lowWhite: 0.55, highWhite: 0.80)
 
-    func testPhysicalReferenceEndpointsAndEveryIntermediateStep() {
+    func testPhysicalReferenceEndpointsAndEveryIntermediateStep() throws {
         XCTAssertEqual(curve.output(at: 0).hardware, 0)
         XCTAssertEqual(curve.output(at: 0).white, 0.55, accuracy: 0.000001)
         XCTAssertEqual(curve.output(at: 100).hardware, 40)
         XCTAssertEqual(curve.output(at: 100).white, 0.80, accuracy: 0.000001)
-        XCTAssertEqual(curve.output(at: 50).hardware, 20)
-        XCTAssertEqual(curve.output(at: 50).white, sqrt(0.55 * 0.80), accuracy: 0.000001)
+        XCTAssertEqual(curve.output(at: 50).hardware, 0)
+        XCTAssertEqual(curve.output(at: 75).hardware, 20)
+        XCTAssertEqual(curve.output(at: 50).white, 0.80)
+        XCTAssertEqual(curve.output(at: 25).white, sqrt(0.55 * 0.80), accuracy: 0.000001)
         for n in 1...100 {
             let before = curve.output(at: n - 1), after = curve.output(at: n)
-            XCTAssertGreaterThanOrEqual(after.hardware, before.hardware)
-            XCTAssertGreaterThan(after.white, before.white)
-            XCTAssertTrue((1...40).contains(after.hardware))
+            let hardware = try XCTUnwrap(after.hardware)
+            XCTAssertGreaterThanOrEqual(hardware, try XCTUnwrap(before.hardware))
+            XCTAssertGreaterThanOrEqual(after.white, before.white)
+            XCTAssertTrue((0...40).contains(hardware))
+            XCTAssertTrue(before.hardware == after.hardware || before.white == after.white)
         }
         XCTAssertFalse(curve.isValid(for: 39))
+    }
+
+    func testEveryKeyStepChangesExactlyOneControlIncludingShortHardwareRanges() {
+        for peak in [0, 1, 2, 4, 7, 8, 20, 40, 100, 65535] {
+            let curve = BrightnessCurve(maximumHardware: peak, lowWhite: 0.45, highWhite: 0.8)
+            XCTAssertTrue(BrightnessStep.grid.contains(curve.crossover))
+            for n in 0...100 {
+                let before = curve.output(at: n)
+                for direction in [BrightnessStep.up, .down] {
+                    let next = direction.next(from: n)
+                    guard next != n else { continue }
+                    let after = curve.output(at: next)
+                    // An arbitrary physical level very close to a grid stop can
+                    // round to the same integer hardware setting, never to two writes.
+                    XCTAssertTrue(before.hardware == after.hardware || before.white == after.white)
+                    if BrightnessStep.grid.contains(n) { XCTAssertNotEqual(before, after) }
+                }
+            }
+        }
+    }
+
+    func testWiderSoftwareRangePreservesOldViewingLevelAndHasRoomBothWays() {
+        let curve = BrightnessCurve.softwareDefault(maximum: 40)
+        XCTAssertTrue(curve.isValid(for: nil))
+        XCTAssertEqual(curve.nearestLevel(forWhite: 0.45), 50)
+        XCTAssertEqual(curve.output(at: 50).white, 0.45, accuracy: 0.003)
+        XCTAssertEqual(curve.output(at: 0).white, 0.20)
+        XCTAssertEqual(curve.output(at: 100).white, 1)
+        XCTAssertNil(curve.output(at: 0).hardware)
+        XCTAssertNil(curve.output(at: 100).hardware)
+        for n in 1...100 {
+            XCTAssertGreaterThan(curve.output(at: n).white, curve.output(at: n - 1).white)
+        }
     }
 
     func testPhysicalSweepFromZeroMaps40Through100OnceAndIgnoresWriteback() {
@@ -124,20 +161,28 @@ final class BrightnessMappingTests: XCTestCase {
         var changeProfileAtFrame: Int?
         var dropNextWrite = false
         var frames = 0
+        var changes: [(software: Bool, time: TimeInterval)] = []
+        var maximumRequests = 0
+        var supportsDDC = true
 
-        func maximum() -> Int { 100 }
+        func maximum() throws -> Int {
+            maximumRequests += 1
+            guard supportsDDC else { throw DimmerError.message("No DDC") }
+            return 100
+        }
         func read() -> Int { events.append(.read); return hardware }
-        func write(_ value: Int, duringTransfer: () throws -> Void) throws {
+        func write(_ value: Int) throws {
+            changes.append((false, ProcessInfo.processInfo.systemUptime))
             events.append(.ddc(value))
             if !failWrite && !dropNextWrite { hardware = value }
             dropNextWrite = false
             if disconnectAfterWrite { target = nil }
-            try duringTransfer()
             if failWrite { throw DimmerError.message("DDC failed") }
         }
         func original(_ target: BrightnessTarget) -> ColorRamp { ColorRamp(channels: [[0, 1]]) }
         func capture(_ target: BrightnessTarget) -> ColorRamp { ColorRamp(channels: [[0, Float(white)]]) }
         func apply(_ ramp: ColorRamp, white: Double, to target: BrightnessTarget) {
+            changes.append((true, ProcessInfo.processInfo.systemUptime))
             events.append(.gamma(white))
             self.white = white
             frames += 1
@@ -163,7 +208,7 @@ final class BrightnessMappingTests: XCTestCase {
         let curve = custom ?? self.curve
         let config = Calibration(displayUUID: panel.uuid, displayName: "Mock", profilePath: "/test.icc",
                                  curve: curve, level: level)
-        panel.hardware = curve.output(at: level).hardware
+        panel.hardware = curve.output(at: level).hardware ?? panel.hardware
         panel.white = curve.output(at: level).white
         let state = DisplayMapping(device: panel, config: config, store: BrightnessStore(support: root), paused: false)
         _ = try state.poll()
@@ -179,6 +224,134 @@ final class BrightnessMappingTests: XCTestCase {
         panel.events.compactMap { if case .ddc(let value) = $0 { return value }; return nil }
     }
 
+    func testSoftwareModeHasNoDDCTrafficFromConnectionThroughHoldAndResume() throws {
+        panel.supportsDDC = false
+        panel.hardware = 8
+        let software = BrightnessCurve.softwareDefault(maximum: 40)
+        let state = try ready(at: 0, using: software)
+        for direction in [BrightnessStep.up, .down] {
+            panel.events = []
+            var previous = panel.white
+            for index in 0..<16 {
+                XCTAssertTrue(state.step(direction, repeated: index > 0))
+                _ = try state.poll()
+                XCTAssertTrue(direction == .up ? panel.white > previous : panel.white < previous)
+                previous = panel.white
+            }
+            _ = try state.poll()
+            XCTAssertEqual(panel.white, direction == .up ? 1 : 0.20)
+            XCTAssertEqual(gains, direction == .up ? gains.sorted() : gains.sorted(by: >))
+            XCTAssertEqual(state.status.level, direction == .up ? 100 : 0)
+            XCTAssertTrue(writes.isEmpty)
+            XCTAssertFalse(panel.events.contains(.read))
+        }
+        panel.hardware = 31 // Physical buttons remain independent.
+        state.invalidate()
+        _ = try state.poll()
+        XCTAssertEqual(state.status.level, 0)
+        XCTAssertEqual(panel.hardware, 31)
+        XCTAssertEqual(panel.maximumRequests, 0)
+        XCTAssertFalse(panel.events.contains(.read))
+        XCTAssertTrue(writes.isEmpty)
+        let saved = try XCTUnwrap(BrightnessStore(support: root).load()[panel.uuid])
+        XCTAssertEqual(saved.curve, software)
+    }
+
+    func testSoftwareSetupWithoutDDCAndCancelLeavesPhysicalChangesAlone() throws {
+        panel.supportsDDC = false
+        panel.hardware = 8
+        panel.white = 0.45
+        let state = DisplayMapping(device: panel, config: nil, store: BrightnessStore(support: root), paused: false)
+        let setup = try state.begin()
+        XCTAssertNil(setup.maximum)
+        XCTAssertEqual(setup.curve.mode, .software)
+        XCTAssertEqual(setup.level, 50)
+        try state.preview(setup.curve, level: 100)
+        XCTAssertEqual(panel.white, 1)
+        panel.hardware = 17
+        try state.cancel()
+        XCTAssertEqual(panel.white, 0.45, accuracy: 0.000001)
+        XCTAssertEqual(panel.hardware, 17)
+        XCTAssertTrue(writes.isEmpty)
+        XCTAssertFalse(panel.events.contains(.read))
+    }
+
+    func testNoBacklightReadingCannotConfirmAnInterruptedSoftwareFade() throws {
+        let state = try ready(at: 50, using: .softwareDefault(maximum: 40))
+        let original = panel.target
+        panel.changeProfileAtFrame = 3
+        state.step(.up)
+        XCTAssertThrowsError(try state.poll())
+        state.failedPoll()
+        _ = try state.poll()
+        panel.target = original
+        _ = try state.poll()
+        XCTAssertEqual(state.status.level, 50)
+        XCTAssertEqual(panel.white, sqrt(0.20), accuracy: 0.000001)
+        state.step(.up)
+        _ = try state.poll()
+        state.invalidate()
+        _ = try state.poll()
+        XCTAssertEqual(state.config?.level, 56)
+        XCTAssertTrue(writes.isEmpty)
+        XCTAssertFalse(panel.events.contains(.read))
+    }
+
+    func testLeavingHardwarePreviewRestoresBacklightOnceBeforeSoftwareMode() throws {
+        let software = BrightnessCurve.softwareDefault(maximum: 40)
+        panel.hardware = 8
+        let state = try ready(at: 50, using: software)
+        _ = try state.begin()
+        try state.preview(curve, level: 100)
+        XCTAssertEqual(panel.hardware, 40)
+        try state.preview(software, level: 50)
+        XCTAssertEqual(panel.hardware, 8)
+        panel.hardware = 13
+        try state.save(software, name: "Mock")
+        _ = try state.poll()
+        XCTAssertEqual(writes, [40, 8])
+        XCTAssertEqual(panel.hardware, 13)
+        XCTAssertEqual(state.config?.curve.mode, .software)
+    }
+
+    func testOldScaleIsMigratedOnceWithoutTurningItsPreviousBacklightIntoInput() throws {
+        let store = BrightnessStore(support: root)
+        var legacy = curve
+        legacy.mode = nil
+        let original = Calibration(displayUUID: panel.uuid, displayName: "Mock", profilePath: "/test.icc",
+                                   curve: legacy, level: 19)
+        try store.save(original)
+        let loaded = try XCTUnwrap(store.load()[panel.uuid])
+        XCTAssertNil(loaded.curve.mode)
+        panel.hardware = 8
+        panel.white = 0.501983
+        let state = DisplayMapping(device: panel, config: loaded, store: store, paused: false)
+        _ = try state.poll()
+        XCTAssertEqual(state.status.level, 19)
+        XCTAssertEqual(writes, [0])
+        XCTAssertEqual(panel.white, curve.output(at: 19).white)
+        XCTAssertEqual(try store.load()[panel.uuid]?.curve.mode, .split)
+        panel.hardware = 8
+        _ = try state.poll()
+        XCTAssertGreaterThan(state.status.level, 19)
+    }
+
+    func testQuickCrossoverLeavesTimeForBothControlsToSettle() throws {
+        let state = try ready(at: 44)
+        for key in [BrightnessStep.up, .up, .down, .down] {
+            state.step(key)
+            _ = try state.poll()
+        }
+        XCTAssertEqual(writes, [5, 0])
+        var switches = 0
+        for (a,b) in zip(panel.changes, panel.changes.dropFirst()) where a.software != b.software {
+            switches += 1
+            XCTAssertGreaterThanOrEqual(b.time - a.time, DisplayMapping.handoffInterval - 0.002)
+        }
+        XCTAssertEqual(switches, 2)
+        XCTAssertEqual(panel.white, curve.output(at: 44).white)
+    }
+
     func testHoldTraversesAllSixteenStepsBothWaysAndReadsOnlyWhenSettled() throws {
         let state = try ready(at: 0)
         let store = BrightnessStore(support: root)
@@ -189,17 +362,22 @@ final class BrightnessMappingTests: XCTestCase {
             for index in 0..<16 {
                 XCTAssertTrue(state.step(direction, repeated: index > 0))
                 XCTAssertFalse(state.step(direction, repeated: true))
+                let previous = level
+                let before = panel.changes.count
                 level = direction.next(from: level)
                 XCTAssertGreaterThan(try state.poll(), 0)
+                let changes = panel.changes.dropFirst(before)
+                XCTAssertFalse(changes.isEmpty)
+                XCTAssertTrue(changes.allSatisfy { $0.software == (max(previous, level) <= 50) })
                 XCTAssertEqual(state.status.level, level)
                 XCTAssertEqual(panel.hardware, curve.output(at: level).hardware)
                 XCTAssertEqual(panel.white, curve.output(at: level).white, accuracy: 1e-8)
             }
             XCTAssertFalse(state.step(direction, repeated: true))
             XCTAssertEqual(level, direction == .up ? 100 : 0)
-            XCTAssertEqual(writes.count, 16)
+            XCTAssertEqual(writes.count, 8)
             XCTAssertEqual(writes, direction == .up ? writes.sorted() : writes.sorted(by: >))
-            XCTAssertEqual(gains.count, 16 * 8)
+            XCTAssertGreaterThanOrEqual(gains.count, 8 * 8)
             XCTAssertEqual(gains, direction == .up ? gains.sorted() : gains.sorted(by: >))
             let whites = [curve.output(at: start).white] + gains
             for (a, b) in zip(whites, whites.dropFirst()) { XCTAssertLessThan(abs(a - b), 0.005) }
@@ -221,7 +399,8 @@ final class BrightnessMappingTests: XCTestCase {
         state.step(.down)
         _ = try state.poll()
         try state.finishKeyboardRun()
-        XCTAssertEqual(writes, [12, 15, 18, 20, 18])
+        XCTAssertTrue(writes.isEmpty)
+        XCTAssertEqual(gains.last, curve.output(at: 44).white)
         XCTAssertEqual(state.config?.level, 44)
         XCTAssertEqual(panel.white, curve.output(at: 44).white, accuracy: 1e-8)
     }
@@ -240,10 +419,11 @@ final class BrightnessMappingTests: XCTestCase {
         state.step(.down)
         XCTAssertFalse(state.hasPendingStep)
         _ = try state.poll()
-        XCTAssertEqual(writes, [10, 8])
-        XCTAssertEqual(gains.count, 16)
-        XCTAssertEqual(gains.prefix(8).sorted(), Array(gains.prefix(8)))
-        XCTAssertEqual(gains.suffix(8).sorted(by: >), Array(gains.suffix(8)))
+        XCTAssertTrue(writes.isEmpty)
+        let half = gains.count / 2
+        XCTAssertGreaterThanOrEqual(half, 8)
+        XCTAssertEqual(gains.prefix(half).sorted(), Array(gains.prefix(half)))
+        XCTAssertEqual(gains.suffix(half).sorted(by: >), Array(gains.suffix(half)))
         XCTAssertEqual(panel.white, curve.output(at: 19).white)
         XCTAssertEqual(state.config?.level, 19)
     }
@@ -266,13 +446,13 @@ final class BrightnessMappingTests: XCTestCase {
         panel.dropNextWrite = true
         state.step(.up)
         _ = try state.poll()
-        XCTAssertEqual(panel.hardware, 20)
+        XCTAssertEqual(panel.hardware, 0)
         XCTAssertEqual(state.config?.level, 50)
         _ = try state.poll()
-        XCTAssertEqual(writes, [22, 22])
-        XCTAssertEqual(gains.count, 8)
+        XCTAssertEqual(writes, [5, 5])
+        XCTAssertTrue(gains.isEmpty)
         XCTAssertEqual(state.config?.level, 56)
-        XCTAssertEqual(panel.hardware, 22)
+        XCTAssertEqual(panel.hardware, 5)
     }
 
     func testReconnectRecognizesOnlyTheInterruptedWriteThatActuallyReachedThePanel() throws {
@@ -282,15 +462,15 @@ final class BrightnessMappingTests: XCTestCase {
         state.invalidate()
         _ = try state.poll()
         XCTAssertEqual(state.config?.level, 56)
-        XCTAssertEqual(writes, [22])
+        XCTAssertEqual(writes, [5])
 
         state.step(.up)
         _ = try state.poll()
         state.invalidate()
-        panel.hardware = 22 // user changed the monitor during the disconnection
+        panel.hardware = 5 // user changed the monitor during the disconnection
         _ = try state.poll()
         XCTAssertEqual(state.config?.level, 56)
-        XCTAssertEqual(writes, [22, 25])
+        XCTAssertEqual(writes, [5, 10])
         XCTAssertEqual(panel.white, curve.output(at: 56).white)
     }
 
@@ -308,25 +488,25 @@ final class BrightnessMappingTests: XCTestCase {
         controller.step(.up, repeated: false)
         wait(for: [confirmed], timeout: 3)
         controller.stop()
-        XCTAssertEqual(writes, [22, 25])
+        XCTAssertEqual(writes, [5, 10])
         XCTAssertEqual(try BrightnessStore(support: root).load()[panel.uuid]?.level, 63)
     }
 
-    func testPartialDimRetriesHardwareWithoutReplayingGammaOrTrackingTheDial() throws {
-        let state = try ready()
+    func testDimRetriesHardwareWithoutReplayingGammaOrTrackingTheDial() throws {
+        let state = try ready(at: 63)
         panel.failWrite = true
         state.step(.down)
         XCTAssertThrowsError(try state.poll())
-        XCTAssertEqual(writes, [18])
-        XCTAssertEqual(gains.last, curve.output(at: 44).white)
-        XCTAssertEqual(state.status.level, 50)
+        XCTAssertEqual(writes, [5])
+        XCTAssertTrue(gains.isEmpty)
+        XCTAssertEqual(state.status.level, 63)
         state.failedPoll()
         panel.events = []
         panel.failWrite = false
         _ = try state.poll()
-        XCTAssertEqual(panel.events, [.read, .verify, .ddc(18), .read])
-        XCTAssertEqual(state.status.level, 44)
-        XCTAssertEqual(try BrightnessStore(support: root).load()[panel.uuid]?.level, 44)
+        XCTAssertEqual(panel.events, [.read, .verify, .ddc(5), .read])
+        XCTAssertEqual(state.status.level, 56)
+        XCTAssertEqual(try BrightnessStore(support: root).load()[panel.uuid]?.level, 56)
     }
 
     func testDisconnectBetweenWritesBlocksGammaAndDoesNotCommit() throws {
@@ -334,7 +514,7 @@ final class BrightnessMappingTests: XCTestCase {
         panel.disconnectAfterWrite = true
         state.step(.up)
         XCTAssertThrowsError(try state.poll())
-        XCTAssertEqual(panel.events, [.ddc(22)])
+        XCTAssertEqual(panel.events, [.ddc(5)])
         XCTAssertEqual(state.status.level, 50)
     }
 
@@ -394,7 +574,7 @@ final class BrightnessMappingTests: XCTestCase {
         XCTAssertTrue(state.step(.down))
         _ = try state.poll()
         XCTAssertEqual(state.status.level, 44)
-        XCTAssertEqual(writes, [preview.output(at: 44).hardware])
+        XCTAssertEqual(writes, [try XCTUnwrap(preview.output(at: 44).hardware)])
         XCTAssertEqual(gains, gains.sorted(by: >))
         XCTAssertEqual(panel.white, preview.output(at: 44).white)
         _ = try state.poll()
@@ -433,13 +613,13 @@ final class BrightnessMappingTests: XCTestCase {
         try state.preview(curve, level: 100)
         panel.events = []
         try state.preview(BrightnessCurve(maximumHardware: 30, lowWhite: 0.45, highWhite: 0.8), level: 100)
-        XCTAssertEqual(panel.events, [.read, .ddc(30), .read])
+        XCTAssertEqual(panel.events, [.read, .verify, .ddc(30), .read])
         panel.events = []
         let lowered = BrightnessCurve(maximumHardware: 30, lowWhite: 0.45, highWhite: 0.7)
         try state.preview(lowered, level: 100)
         XCTAssertEqual(panel.events, [.read, .verify, .gamma(lowered.output(at: 100).white), .verify])
         try state.cancel()
-        XCTAssertEqual(panel.hardware, 20)
+        XCTAssertEqual(panel.hardware, 0)
         XCTAssertEqual(panel.white, curve.output(at: 50).white, accuracy: 0.000001)
     }
 }
@@ -481,6 +661,6 @@ final class BrightnessStoreTests: XCTestCase {
         XCTAssertFalse(try store.migrateLegacy(level: 80))
         let migrated = try XCTUnwrap(try store.load()[uuid])
         XCTAssertEqual(migrated.level, 37)
-        XCTAssertEqual(migrated.curve, BrightnessCurve(maximumHardware: 40, lowWhite: 0.55, highWhite: 0.8))
+        XCTAssertEqual(migrated.curve, BrightnessCurve(maximumHardware: 40, lowWhite: 0.55, highWhite: 0.8, mode: nil))
     }
 }

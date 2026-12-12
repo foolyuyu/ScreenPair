@@ -3,15 +3,15 @@ import IOKit.hidsystem
 
 enum BrightnessStep: Hashable {
     case up, down
+    static let grid = (0...16).map { Int((Double($0) * 100 / 16).rounded()) }
 
     /// Sixteen keyboard steps, like the built-in display. A level between grid points
     /// moves to the nearest grid point in the pressed direction.
     func next(from level: Int) -> Int {
         let level = min(100, max(0, level))
-        let grid = (0...16).map { Int((Double($0) * 100 / 16).rounded()) }
         switch self {
-        case .up: return grid.first { $0 > level } ?? 100
-        case .down: return grid.last { $0 < level } ?? 0
+        case .up: return Self.grid.first { $0 > level } ?? 100
+        case .down: return Self.grid.last { $0 < level } ?? 0
         }
     }
 }

@@ -4,7 +4,7 @@ struct Calibration: Codable, Equatable {
     let displayUUID: UUID
     let displayName: String
     let profilePath: String
-    let curve: BrightnessCurve
+    var curve: BrightnessCurve
     var level: Int
 
     var profileURL: URL {
