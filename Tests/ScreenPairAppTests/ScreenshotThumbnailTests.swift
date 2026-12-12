@@ -16,6 +16,15 @@ final class ScreenshotThumbnailTests: XCTestCase {
         XCTAssertEqual(ScreenshotChord.selection.watchDuration, 60)
     }
 
+    func testASmallHostOffsetIsCorrectedOnceAndALargeOneIsLeftAlone() {
+        let external = CGRect(x: 1280, y: 0, width: 1920, height: 1080)
+        let written = CGPoint(x: 1920, y: 997)
+        let shifted = CGRect(x: 1936, y: 248, width: 1280, height: 832)
+        XCTAssertEqual(ThumbnailPlacement.corrected(written, host: shifted, on: external), CGPoint(x: 1904, y: 997))
+        XCTAssertNil(ThumbnailPlacement.corrected(written, host: shifted.offsetBy(dx: -16, dy: 0), on: external))
+        XCTAssertNil(ThumbnailPlacement.corrected(written, host: CGRect(x: 0, y: 0, width: 1280, height: 832), on: external))
+    }
+
     func testRepeatedNotificationsAndASecondShortcutCannotRewriteALiveThumbnail() {
         var presentation = ThumbnailPresentation<Int>()
         let small = CGSize(width: 52, height: 83)
@@ -33,19 +42,76 @@ final class ScreenshotThumbnailTests: XCTestCase {
         XCTAssertTrue(presentation.needsPlacement(1))
     }
 
-    func testUsableCornerExcludesBottomOrRightDockAndIdentifiesTheMatchingHost() throws {
-        let display = CGRect(x: 1280, y: -248, width: 1920, height: 1080)
-        for visible in [CGRect(x: 1280, y: -224, width: 1920, height: 990),
-                        CGRect(x: 1280, y: -224, width: 1840, height: 1056)] {
-            let screen = Display(id: "external", frame: display, usable: visible)
-            let target = try XCTUnwrap(ThumbnailPlacement.requiredPosition(on: screen, host: display, thumbnailHeight: 83))
-            let actual = host(afterWriting: target, host: display.size, thumbnailHeight: 83)
-            XCTAssertNil(ThumbnailPlacement.requiredPosition(on: screen, host: actual, thumbnailHeight: 83))
-            XCTAssertTrue(ThumbnailPlacement.isPlaced(host: actual, on: visible))
-            XCTAssertFalse(ThumbnailPlacement.isPlaced(host: display, on: visible))
-            let thumbnail = CGRect(x: actual.maxX - 120, y: actual.maxY - 83, width: 120, height: 83)
-            XCTAssertEqual(ThumbnailPlacement.hostIndex(for: thumbnail, in: [display, actual]), 1)
-            XCTAssertNil(ThumbnailPlacement.hostIndex(for: thumbnail, in: [actual, actual]))
+    private let home = CGRect(x: 0, y: 0, width: 1280, height: 832)
+    private let external = CGRect(x: 1280, y: 0, width: 1920, height: 1080)
+    private let first = CGRect(x: 1136, y: 732.8, width: 128, height: 83.2)
+    private let reused = CGRect(x: -784, y: 484.8, width: 128, height: 83.2)
+    private let placed = CGRect(x: 1920, y: 248, width: 1280, height: 832)
+
+    func testCleanupDistinguishesAnEmptyHostFromAnInvalidOrReusedHandle() {
+        let plan = ThumbnailPlacement(home: home, usable: external)
+        XCTAssertEqual(plan.restorePosition(size: .zero, replacing: false), CGPoint(x: 0, y: 832))
+        XCTAssertNil(plan.restorePosition(size: nil, replacing: true))
+        XCTAssertNil(plan.restorePosition(size: first.size, replacing: false))
+        XCTAssertNil(plan.restorePosition(size: home.size, replacing: true))
+        XCTAssertEqual(plan.restorePosition(size: first.size, replacing: true), CGPoint(x: 0, y: 748.8))
+    }
+
+    func testOnlyAnUnchangedEmptyHostGetsAnAlternateRestorePoint() {
+        let plan = ThumbnailPlacement(home: home, usable: external)
+        let point = CGPoint(x: 0, y: 832)
+        XCTAssertEqual(plan.restoreCorrection(point, before: placed, after: placed, empty: true), CGPoint(x: 1, y: 832))
+        XCTAssertNil(plan.restoreCorrection(point, before: placed, after: placed, empty: false))
+        XCTAssertNil(plan.restoreCorrection(point, before: placed, after: home, empty: true))
+        XCTAssertNil(plan.restoreCorrection(point, before: placed, after: home.offsetBy(dx: 80, dy: 0), empty: true))
+    }
+
+    func testSameLocalFrameCanBePlacedOnAnotherDisplayAndCorrectedOnce() {
+        var plan = ThumbnailPlacement(home: home, usable: external)
+        XCTAssertEqual(plan.next(host: home, layer: first), .move(CGPoint(x: 1920, y: 996.8)))
+        let shifted = placed.offsetBy(dx: 16, dy: 0)
+        XCTAssertEqual(plan.next(host: shifted, layer: first), .move(CGPoint(x: 1904, y: 996.8)))
+        var stuck = plan
+        XCTAssertEqual(stuck.next(host: shifted, layer: first), .missed)
+        // AX still reports the local frame, outside the external display's global bounds.
+        XCTAssertEqual(plan.next(host: placed, layer: first), .placed)
+        XCTAssertEqual(ThumbnailPlacement.position(on: home, host: placed.size, thumbnailHeight: 0),
+                       CGPoint(x: 0, y: 832))
+    }
+
+    func testClippedReuseReturnsHomeAndOnlyMovesAgainAfterReflow() {
+        var plan = ThumbnailPlacement(home: home, usable: external)
+        XCTAssertEqual(plan.next(host: placed, layer: reused), .reset(CGPoint(x: 0, y: 748.8)))
+        var clipped = plan
+        XCTAssertEqual(clipped.next(host: home, layer: reused), .clipped)
+        var refused = plan
+        XCTAssertEqual(refused.next(host: placed, layer: reused), .missed)
+        XCTAssertEqual(plan.next(host: home, layer: first), .move(CGPoint(x: 1920, y: 996.8)))
+        XCTAssertEqual(plan.next(host: placed, layer: first), .placed)
+        XCTAssertEqual(plan.next(host: placed, layer: reused), .missed)
+    }
+
+    func testClippedReuseAlsoRecoversWhenPointerHasReturnedToPrimary() {
+        var plan = ThumbnailPlacement(home: home, usable: home)
+        XCTAssertEqual(plan.next(host: placed, layer: reused), .reset(CGPoint(x: 0, y: 748.8)))
+        XCTAssertEqual(plan.next(host: home.offsetBy(dx: 6, dy: 0), layer: reused), .reset(CGPoint(x: -6, y: 748.8)))
+        XCTAssertEqual(plan.next(host: home, layer: first), .placed)
+    }
+
+    func testDisplacedUnclippedLayerIsCompensatedOnLeftAboveAndDockInsetDisplays() throws {
+        let layer = first.offsetBy(dx: -320, dy: -100)
+        for visible in [CGRect(x: -1920, y: 0, width: 1920, height: 1080),
+                        CGRect(x: 0, y: -1440, width: 2560, height: 1440),
+                        CGRect(x: 1280, y: 24, width: 1920, height: 990),
+                        CGRect(x: 1280, y: 24, width: 1840, height: 1056)] {
+            var plan = ThumbnailPlacement(home: home, usable: visible)
+            let target = try XCTUnwrap(plan.destination(for: layer))
+            let visual = layer.offsetBy(dx: target.minX, dy: target.minY)
+            XCTAssertEqual(visual.maxX, visible.maxX - 16, accuracy: 0.01)
+            XCTAssertEqual(visual.maxY, visible.maxY - 16, accuracy: 0.01)
+            XCTAssertEqual(plan.next(host: target, layer: layer), .placed)
+            XCTAssertNil(plan.destination(for: layer.offsetBy(dx: 0, dy: 117)))
+            XCTAssertEqual(plan.next(host: external, layer: first), .missed)
         }
     }
 
