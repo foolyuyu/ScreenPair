@@ -20,6 +20,8 @@ struct BrightnessKeyRoute {
     // A key-up belongs to the key sequence even if the pointer has since moved.
     private var swallowed: Set<BrightnessStep> = []
 
+    static func isRepeat(_ data: Int) -> Bool { data & 1 != 0 }
+
     static func routes(to display: CGDirectDisplayID, builtIn: Bool, status: BrightnessStatus?, profile: URL?) -> Bool {
         guard !builtIn, let status, let config = status.calibration, let ready = status.available else { return false }
         return ready.display == display && ready.profile == profile && config.profileURL == profile
@@ -38,7 +40,7 @@ struct BrightnessKeyRoute {
             let handled = adjust(direction)
             // Repeats are routed at their own pointer position. If macOS saw
             // any down in this sequence, let it finish that sequence on key-up.
-            if data & 1 == 0 && handled { swallowed.insert(direction) }
+            if !Self.isRepeat(data) && handled { swallowed.insert(direction) }
             if !handled { swallowed.remove(direction) }
             return handled
         case 0x0b: return swallowed.remove(direction) != nil
@@ -50,7 +52,7 @@ struct BrightnessKeyRoute {
 final class BrightnessKeys {
     private var tap: CFMachPort?
     private var route = BrightnessKeyRoute()
-    var adjust: ((BrightnessStep) -> Bool)?
+    var adjust: ((BrightnessStep, Bool) -> Bool)?
 
     func enable(_ enabled: Bool) {
         guard enabled else {
@@ -74,7 +76,7 @@ final class BrightnessKeys {
             guard type.rawValue == NSEvent.EventType.systemDefined.rawValue,
                   let key = NSEvent(cgEvent: event), key.type == .systemDefined else { return pass }
             return owner.route.consume(subtype: Int(key.subtype.rawValue), data: key.data1) {
-                owner.adjust?($0) == true
+                owner.adjust?($0, BrightnessKeyRoute.isRepeat(key.data1)) == true
             } ? nil : pass
         }, userInfo: Unmanaged.passUnretained(self).toOpaque())
         if let tap {

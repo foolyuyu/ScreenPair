@@ -54,9 +54,9 @@ struct BrightnessDisplay: Equatable {
                 _ = controller(for: uuid)
             }
         } catch { log.error("读取亮度映射失败：\(error.localizedDescription, privacy: .public)") }
-        keys.adjust = { [weak self] step in
+        keys.adjust = { [weak self] step, repeated in
             guard let self, let screen = pointer() else { return false }
-            return self.adjust(step, on: displayID(screen))
+            return self.adjust(step, repeated: repeated, on: displayID(screen))
         }
         let ws = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification, NSWorkspace.screensDidSleepNotification,
@@ -71,12 +71,12 @@ struct BrightnessDisplay: Equatable {
         keys.enable(Self.supported && trusted && !suspended && !paused && statuses.values.contains { $0.calibration != nil })
     }
 
-    private func adjust(_ step: BrightnessStep, on id: CGDirectDisplayID) -> Bool {
+    private func adjust(_ step: BrightnessStep, repeated: Bool, on id: CGDirectDisplayID) -> Bool {
         guard !paused, !suspended, let uuid = monitorUUID(id), let controller = controllers[uuid],
               CGDisplayIsInMirrorSet(id) == 0, CGDisplayIsActive(id) != 0, CGDisplayIsAsleep(id) == 0,
               BrightnessKeyRoute.routes(to: id, builtIn: CGDisplayIsBuiltin(id) != 0,
                                         status: statuses[uuid], profile: selectedProfile(id)) else { return false }
-        controller.step(step)
+        controller.step(step, repeated: repeated)
         return true
     }
 

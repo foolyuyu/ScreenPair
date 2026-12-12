@@ -1,8 +1,23 @@
 import Foundation
 import OSLog
 
-/// One worker per display. Key repeats accumulate in the pending level. During a
-/// drag the timer writes the newest endpoint as soon as the previous I/O finishes.
+/// Timestamp input before dispatch. An auto-repeat that arrived while the last
+/// step was in flight must not start a new movement after the key is released.
+struct BrightnessKeyPacing {
+    static let interval: TimeInterval = 0.12
+    private var earliestRepeat: TimeInterval = 0
+
+    func accepts(repeated: Bool, receivedAt time: TimeInterval) -> Bool {
+        !repeated || time >= earliestRepeat
+    }
+
+    mutating func completed(startedAt start: TimeInterval, finishedAt end: TimeInterval) {
+        earliestRepeat = max(start + Self.interval, end)
+    }
+}
+
+/// One worker per display. During a drag the timer writes the newest endpoint
+/// as soon as the previous I/O finishes.
 final class MappingController {
     private let state: DisplayMapping
     private let queue: DispatchQueue
@@ -12,6 +27,7 @@ final class MappingController {
     private var endpoint: (BrightnessCurve, Int)?
     private var previewIssue: ((String) -> Void)?
     private var failures = 0
+    private var pacing = BrightnessKeyPacing()
     private let log = Logger(subsystem: "io.github.foolyuyu.ScreenPair", category: "brightness")
 
     init(state: DisplayMapping, uuid: UUID, changed: @escaping (BrightnessStatus) -> Void) {
@@ -36,6 +52,8 @@ final class MappingController {
     }
 
     private func poll() {
+        let start = ProcessInfo.processInfo.systemUptime
+        let isKeyStep = state.hasPendingStep
         do {
             if let (curve, level) = endpoint {
                 endpoint = nil
@@ -52,15 +70,25 @@ final class MappingController {
             failures = min(5, failures + 1)
             schedule(pow(2, Double(failures - 1)))
         }
+        if isKeyStep {
+            pacing.completed(startedAt: start, finishedAt: ProcessInfo.processInfo.systemUptime)
+        }
         publish()
     }
 
-    func step(_ direction: BrightnessStep) {
-        queue.async { self.state.step(direction); self.schedule(0) }
+    func step(_ direction: BrightnessStep, repeated: Bool) {
+        let received = ProcessInfo.processInfo.systemUptime
+        queue.async {
+            guard self.pacing.accepts(repeated: repeated, receivedAt: received) else { return }
+            if self.state.step(direction, repeated: repeated) { self.schedule(0) }
+        }
     }
 
     func environmentChanged(paused: Bool) {
         queue.async {
+            self.pacing = BrightnessKeyPacing()
+            do { try self.state.finishKeyboardRun() }
+            catch { self.log.error("\(error.localizedDescription, privacy: .public)") }
             self.state.paused = paused
             self.state.invalidate()
             self.schedule(0)
@@ -105,6 +133,8 @@ final class MappingController {
     func stop() {
         queue.sync {
             timer.cancel()
+            do { try state.finishKeyboardRun() }
+            catch { log.error("\(error.localizedDescription, privacy: .public)") }
             do {
                 try state.cancel()
                 try state.restoreProfile()

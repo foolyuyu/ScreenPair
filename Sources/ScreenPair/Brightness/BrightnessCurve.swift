@@ -21,7 +21,8 @@ struct BrightnessCurve: Codable, Equatable {
         let hardware = t == 0 || maximumHardware == 0 ? 0 : max(1, Int((Double(maximumHardware) * t).rounded()))
         // Equal steps change digital white by equal ratios. The panel's backlight
         // runs through the calibrated hardware range in parallel.
-        return Output(hardware: hardware, white: lowWhite * pow(highWhite / lowWhite, t))
+        let white = t == 1 ? highWhite : lowWhite * pow(highWhite / lowWhite, t)
+        return Output(hardware: hardware, white: white)
     }
 }
 

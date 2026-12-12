@@ -77,7 +77,10 @@ struct ColorRamp {
     }
 
     func apply(to display: CGDirectDisplayID, white: Double) throws {
-        let scale: Float = peak == 0 ? 1 : Float(white / peak)
+        guard peak > 0, white.isFinite, white > 0, white <= 1 else {
+            throw DimmerError.message("无法应用空白或无效的显示器校准曲线")
+        }
+        let scale = Float(white / peak)
         let rgb = channels.map { $0.map { min(1, $0 * scale) } }
         guard CGSetDisplayTransferByTable(display, UInt32(rgb[0].count), rgb[0], rgb[1], rgb[2]) == .success else {
             throw DimmerError.message("macOS 尚未应用外接屏的亮度曲线")
@@ -104,7 +107,7 @@ struct DDC {
     let binary: URL
     let display: UUID
 
-    private func run(_ args: [String]) throws -> String {
+    private func run(_ args: [String], duringTransfer: () throws -> Void = {}) throws -> String {
         let task = Process(), pipe = Pipe(), finished = DispatchSemaphore(value: 0)
         task.executableURL = binary
         task.arguments = ["display", display.uuidString] + args
@@ -112,13 +115,18 @@ struct DDC {
         task.standardError = FileHandle.nullDevice
         task.terminationHandler = { _ in finished.signal() }
         try task.run()
-        if finished.wait(timeout: .now() + 2.5) == .timedOut {
+        // The helper performs the I²C transfer in its own process. Use that time
+        // for the fade, even on panels that take a long time to acknowledge.
+        let deadline = DispatchTime.now() + 2.5
+        let transition = Result { try duringTransfer() }
+        if finished.wait(timeout: deadline) == .timedOut {
             if task.isRunning { task.terminate() }
             if finished.wait(timeout: .now() + 0.2) == .timedOut, task.isRunning {
                 _ = kill(task.processIdentifier, SIGKILL)
             }
             throw DimmerError.message("显示器暂未响应 DDC")
         }
+        try transition.get()
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         guard task.terminationStatus == 0, let result = String(data: data, encoding: .utf8) else {
             throw DimmerError.message("显示器未响应 DDC/CI 亮度命令")
@@ -133,7 +141,9 @@ struct DDC {
         return n
     }
 
-    func write(_ value: Int) throws { _ = try run(["set", "luminance", String(value)]) }
+    func write(_ value: Int, duringTransfer: () throws -> Void) throws {
+        _ = try run(["set", "luminance", String(value)], duringTransfer: duringTransfer)
+    }
 }
 
 struct BrightnessTarget: Equatable {
@@ -146,11 +156,15 @@ protocol BrightnessDevice {
     var target: BrightnessTarget? { get }
     func maximum() throws -> Int
     func read() throws -> Int
-    func write(_ value: Int) throws
+    func write(_ value: Int, duringTransfer: () throws -> Void) throws
     func original(_ target: BrightnessTarget) throws -> ColorRamp
     func capture(_ target: BrightnessTarget) throws -> ColorRamp
     func apply(_ ramp: ColorRamp, white: Double, to target: BrightnessTarget) throws
     func matches(_ ramp: ColorRamp, white: Double, on target: BrightnessTarget) -> Bool
+}
+
+extension BrightnessDevice {
+    func write(_ value: Int) throws { try write(value, duringTransfer: {}) }
 }
 
 // Workspace notifications can arrive while a helper process is reading a monitor.
@@ -177,7 +191,9 @@ struct BrightnessMonitor: BrightnessDevice {
         return try ddc.read("max")
     }
     func read() throws -> Int { try ddc.read() }
-    func write(_ value: Int) throws { try ddc.write(value) }
+    func write(_ value: Int, duringTransfer: () throws -> Void) throws {
+        try ddc.write(value, duringTransfer: duringTransfer)
+    }
     func original(_ target: BrightnessTarget) throws -> ColorRamp { try ColorRamp(profile: target.profile) }
     func capture(_ target: BrightnessTarget) throws -> ColorRamp { try ColorRamp.snapshot(target.display) }
     func apply(_ ramp: ColorRamp, white: Double, to target: BrightnessTarget) throws {
